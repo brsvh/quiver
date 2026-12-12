@@ -1,5 +1,25 @@
 ;;; quiver-mode.el --- Semantic binding arrows -*- lexical-binding: t; -*-
+;; Author: Julian Herrera <vidjuheffex@users.noreply.github.com>
+;; Assisted-by: ChatGPT:GPT-6.2
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is part of Quiver.
+;;
+;; Quiver is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; Quiver is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+;; or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+;; License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with Quiver.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+;; Provider-independent semantic annotation controller.
 ;;; Code:
 (require 'quiver)
 
@@ -58,12 +78,12 @@ Zero disables the cache.  Active annotations are not polled for expiry."
   :group 'quiver)
 
 (defface quiver-definition
-  '((t :inherit font-lock-function-name-face :weight bold :underline t))
+  '((t :inherit font-lock-function-name-face))
   "Face for the definition of the active binding."
   :group 'quiver)
 
 (defface quiver-reference
-  '((t :inherit highlight :underline t))
+  '((t :inherit highlight))
   "Face for occurrences of the active binding."
   :group 'quiver)
 
@@ -201,7 +221,7 @@ This never moves point, selects a window, or installs mouse bindings."
       (setq quiver--hover-last-sample sample)
       (if (eq quiver--hover-source 'point)
           (cons 'point (window-point window))
-        (when-let ((position (quiver--hover-position window sample)))
+        (when-let* ((position (quiver--hover-position window sample)))
           (cons 'hover position)))))))
 
 (defun quiver--hover-tick ()
@@ -234,12 +254,13 @@ This never moves point, selects a window, or installs mouse bindings."
   (quiver--observe))
 
 (defun quiver--snapshot ()
+  "Capture the current eligible window, document and activation state."
   (let ((window (selected-window)))
     (when (quiver--semantic-window-p window)
       (with-current-buffer (window-buffer window)
         (when (and quiver-mode (functionp quiver-provider-function))
           (condition-case err
-              (when-let ((target (quiver--input-target window)))
+              (when-let* ((target (quiver--input-target window)))
                 (make-quiver-query
                  :buffer (current-buffer) :window window :position (cdr target)
                  :activation (car target)
@@ -266,13 +287,16 @@ This never moves point, selects a window, or installs mouse bindings."
        (equal (quiver-query-generation a) (quiver-query-generation b))))
 
 (defun quiver--same-context-p (a b)
+  "Return non-nil if queries A and B share document and window identity."
   (and (quiver--same-document-p a b)
        (eq (quiver-query-window a) (quiver-query-window b))))
 
 (defun quiver--contains-p (range position)
+  "Return non-nil if half-open RANGE contains POSITION."
   (and range (<= (car range) position) (< position (cdr range))))
 
 (defun quiver--result-contains-p (result position)
+  "Return non-nil if RESULT includes POSITION in any endpoint."
   (and result
        (or (quiver--contains-p (quiver-result-definition result) position)
            (cl-some (lambda (range) (quiver--contains-p range position))
@@ -338,7 +362,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
                        (min (length quiver--cache) quiver-cache-size))))))
 
 (defun quiver--valid-result (result query)
-  "Validate and normalize RESULT without inferring any bindings."
+  "Validate and normalize RESULT for QUERY without inferring any bindings."
   (when (quiver-result-p result)
     (with-current-buffer (quiver-query-buffer query)
       (cl-labels ((valid (range)
@@ -359,12 +383,12 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
 
 (defun quiver--dispose ()
   "Cancel the active query and remove only annotations owned by this mode."
-  (when-let ((state quiver--active))
+  (when-let* ((state quiver--active))
     ;; Invalidate first, since cancellation itself may invoke the callback.
     (setq quiver--active nil)
     (when (timerp (quiver--controller-timer state))
       (cancel-timer (quiver--controller-timer state)))
-    (when-let ((cancel (quiver--controller-cancel state)))
+    (when-let* ((cancel (quiver--controller-cancel state)))
       (ignore-errors (funcall cancel)))
     (mapc #'delete-overlay (quiver--controller-overlays state))
     (when (and (quiver--controller-renderer state)
@@ -372,6 +396,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
       (quiver-clear))))
 
 (defun quiver--current-p (state)
+  "Return non-nil if controller STATE still owns the current query."
   (and (eq state quiver--active)
        (let ((query (quiver--controller-query state))
              (now (quiver--snapshot)))
@@ -379,6 +404,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
               (= (quiver-query-position query) (quiver-query-position now))))))
 
 (defun quiver--add-highlight (state range face)
+  "Add an overlay for RANGE with FACE, owned by controller STATE."
   (when range
     (let* ((query (quiver--controller-query state))
            (overlay (make-overlay (car range) (cdr range) (quiver-query-buffer query))))
@@ -389,6 +415,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
       (push overlay (quiver--controller-overlays state)))))
 
 (defun quiver--annotate (state result)
+  "Display RESULT through the renderer or highlights for controller STATE."
   (let* ((query (quiver--controller-query state))
          (window (quiver-query-window query))
          (definition (quiver-result-definition result))
@@ -409,16 +436,18 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
         (quiver--add-highlight state range 'quiver-reference)))))
 
 (defun quiver--deliver (state raw-result &optional cached)
+  "Accept RAW-RESULT for STATE only if its query is still current.
+When CACHED is non-nil, reuse a previously accepted semantic result."
   (when (and (quiver--current-p state)
              (not (quiver--controller-completed state)))
     (setf (quiver--controller-completed state) t
           (quiver--controller-cancel state) nil)
     (let ((query (quiver--controller-query state)))
-      (when-let ((started (quiver--controller-started-at state)))
+      (when-let* ((started (quiver--controller-started-at state)))
         (with-current-buffer (quiver-query-buffer query)
           (setq quiver--last-request-ms (* 1000.0 (- (float-time) started)))))
       (condition-case err
-          (when-let ((result (quiver--valid-result raw-result query)))
+          (when-let* ((result (quiver--valid-result raw-result query)))
             (setf (quiver--controller-result state) result)
             (unless cached (quiver--cache-store query result))
             (quiver--annotate state result))
@@ -426,6 +455,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
                (message "Quiver provider result: %s" (error-message-string err)))))))
 
 (defun quiver--request (state)
+  "Dispatch a semantic query for controller STATE if it is still current."
   (setf (quiver--controller-timer state) nil)
   (when (and (not (quiver--controller-completed state))
              (quiver--current-p state))
@@ -465,7 +495,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
       (when query
         (let ((next (make-quiver--controller :query query)))
           (setq quiver--active next)
-          (if-let ((cached (quiver--cache-lookup query)))
+          (if-let* ((cached (quiver--cache-lookup query)))
               (quiver--deliver next cached t)
             (setf (quiver--controller-timer next)
                   (quiver--schedule-request next))))))))
@@ -485,7 +515,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
 (defun quiver--semantic-frame-deleted (frame)
   "Retire an active query before its FRAME disappears.
 The delete hook runs before the frame is gone, so observe again later."
-  (when-let ((state quiver--active))
+  (when-let* ((state quiver--active))
     (let ((window (quiver-query-window (quiver--controller-query state))))
       (when (or (not (window-live-p window))
                 (eq frame (window-frame window)))
@@ -499,6 +529,7 @@ The delete hook runs before the frame is gone, so observe again later."
     (quiver--schedule-observe)))
 
 (defun quiver--edited (&rest _)
+  "Invalidate semantic cache and schedule observation after a buffer edit."
   (quiver--cache-clear)
   (when buffer-file-name
     (cl-incf quiver--workspace-generation))
@@ -509,6 +540,7 @@ The delete hook runs before the frame is gone, so observe again later."
   (quiver--schedule-observe))
 
 (defun quiver--unregister ()
+  "Remove the current buffer from the semantic controller lifecycle."
   (quiver--cache-clear)
   (remove-hook 'after-change-functions #'quiver--edited t)
   (remove-hook 'kill-buffer-hook #'quiver--unregister t)
@@ -559,7 +591,7 @@ The delete hook runs before the frame is gone, so observe again later."
   "Discard cached semantics and request a fresh result."
   (interactive)
   (quiver--cache-clear)
-  (when-let ((query (quiver--snapshot)))
+  (when-let* ((query (quiver--snapshot)))
     (with-current-buffer (quiver-query-buffer query)
       (quiver--cache-clear)))
   (quiver--dispose)

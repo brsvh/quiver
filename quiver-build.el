@@ -1,5 +1,23 @@
 ;;; quiver-build.el --- Explicit native module builds -*- lexical-binding: t; -*-
+;; Author: Julian Herrera <vidjuheffex@users.noreply.github.com>
+;; Assisted-by: ChatGPT:GPT-6.2
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is part of Quiver.
+;;
+;; Quiver is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; Quiver is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+;; or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+;; License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with Quiver.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
 ;; Native builds are opt-in, and never run when enabling the minor mode.
 ;;; Code:
@@ -14,7 +32,7 @@ When nil, the build script also respects the EMACS_INCLUDE environment variable.
   :group 'quiver)
 
 (defun quiver-build--emacs-executable ()
-  "Return the executable of this Emacs, not whichever emacs is on PATH."
+  "Return the executable of this Emacs, not another Emacs on PATH."
   (let ((file (expand-file-name invocation-name invocation-directory)))
     (unless (file-executable-p file)
       (user-error "Cannot find this Emacs executable: %s" file))

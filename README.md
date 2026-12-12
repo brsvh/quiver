@@ -1,12 +1,27 @@
 # Quiver — semantic arrows for Emacs
 
-Quiver draws DrRacket-style arrows between definitions and their references directly over ordinary Emacs source buffers. It uses semantic information from an existing language server through Eglot, rather than matching identifier names. The macOS renderer draws transparent CoreAnimation vector paths without modifying the source text or its undo history. A highlighting-only fallback works when native rendering is unavailable.
+Quiver draws DrRacket-style arrows between definitions and their references directly over ordinary Emacs source buffers. It uses actual binding identities and semantic locations, rather than matching identifier names. Move point onto a binding or hover over one to see its connections.
+
+The macOS renderer draws transparent CoreAnimation vector paths without modifying source text or undo history. No patched Emacs or external window is required. A highlighting-only fallback works when native rendering is unavailable.
+
+| Provider | Requirement |
+| --- | --- |
+| Eglot | Emacs 30.1+ and an appropriate language server |
+| lsp-mode | Emacs 30.1+, lsp-mode 10+, and an appropriate language server |
+| Emacs Lisp | Emacs 31+ (built-in elisp-scope, no language server) |
+| Custom providers and manual drawing | Emacs 30.1+ |
+
+![Quiver showing semantic binding arrows in a Scheme buffer](docs/quiver-demo.gif)
+
+*Quiver in action with Eglot and the Ocotillo Scheme language server.*
+
+**Graphical arrows currently require the macOS NS port of Emacs.** Other platforms and terminal frames use highlights.
 
 ## Requirements
 
-- GNU Emacs 30.1 or later (developed against Emacs 30.2 and its bundled Eglot).
+- GNU Emacs 30.1 or later. Native Lisp scope analysis requires Emacs 31 or later.
 - For graphical arrows: the macOS NS port of Emacs, dynamic-module support, the Xcode command-line tools and a matching `emacs-module.h` header.
-- For automatic annotations: an Eglot-compatible language server, a custom semantic provider, or Emacs 31's built-in `elisp-scope` for Emacs Lisp.
+- For automatic annotations: one of the semantic providers listed above.
 
 Native rendering is optional; the Lisp package and highlighting fallback do not require an Apple SDK. Other graphical backends are not implemented yet.
 
@@ -90,16 +105,21 @@ Add to your Emacs configuration:
 
 For an already-managed buffer, run `M-x quiver-eglot-enable`. Move point to a definition or reference to see its semantic connections. `M-x quiver-eglot-disable` removes the adapter from the current buffer. The hook enables it again on reconnect. `M-x quiver-mode` toggles the semantic minor mode; a provider must be configured for it to do useful work.
 
+## Try it
+
+After installing, start your existing LSP client or open an Emacs Lisp buffer with the corresponding hook configured. Move point onto a local binding to show its connections. For self-contained demonstrations, clone the repository and use the Makefile targets below; development demo commands are intentionally not installed. Set `quiver-activation` to `both` if you want arrows on mouse hover as well as point.
+
 ## Demos and tests
 
 ```sh
 make test
 make byte-compile
 make demo
+make elisp-demo
 make eglot-demo
 ```
 
-`make demo` opens a read-only Scheme fixture containing two separate bindings with the same name. Move point among the occurrences; only the corresponding binding is connected. `make manual-demo` opens the original editable renderer demonstration. `make highlight-demo` runs the semantic fixture without a native module, including on non-macOS builds.
+Development demonstrations live in `examples/` and are not distributed in MELPA or straight.el packages. They are not autoloaded by package-vc. `make demo` opens a read-only Scheme fixture containing two separate bindings with the same name. Move point among the occurrences; only the corresponding binding is connected. `make manual-demo` opens the original editable renderer demonstration. `make highlight-demo` runs the semantic fixture without a native module, including on non-macOS builds.
 
 `make eglot-demo` opens an editable Python fixture. Run `M-x eglot` in that buffer with an installed Python language server. If necessary, install one using `uv tool install python-lsp-server` and ensure `pylsp` is on your PATH. The demo uses the server you have installed; Quiver does not install or start a separate client.
 
@@ -174,7 +194,7 @@ The native renderer scales the open arrowhead with stroke width and limits
 it to the available terminal segment and endpoint separation. Its calling
 convention is unchanged; rebuild the native module for the improved heads.
 
-Try `make routing-demo` (or `M-x quiver-routing-demo`) for a dense binding
+Try `make routing-demo` from a source checkout for a dense binding
 fixture without a language server. Compare `adaptive` and `classic` by
 setting `quiver-routing` and running `M-x quiver-refresh`. Resize the
 window or change the arrow limit to exercise compact lanes.
@@ -198,7 +218,7 @@ provider requests and last accepted request latency in milliseconds, plus
 process-wide native update and no-op counts. Native rendering still
 computes geometry, but avoids rebuilding paths or touching layers when
 curves, style, attachment and backing scale are unchanged. Rebuild the
-native module and restart Emacs to get the native optimization. `M-x quiver-mode-diagnostics`, `M-x quiver-eglot-diagnostics`, and `M-x eglot-events-buffer` help diagnose rendering, normalization and server traffic.
+native module and restart Emacs to get the native optimization. `M-x quiver-mode-diagnostics`, `M-x quiver-renderer-diagnostics`, `M-x quiver-eglot-diagnostics`, and `M-x eglot-events-buffer` help diagnose rendering, normalization and server traffic.
 
 ## Emacs Lisp without a language server
 
@@ -227,7 +247,7 @@ hover behavior work normally. Run `M-x quiver-refresh` after changing
 analyzer settings. Existing providers are not replaced by the setup hook;
 if you explicitly want Eglot instead, disable the Lisp provider first.
 
-Try `M-x quiver-elisp-demo` (or `make elisp-demo`) on Emacs 31 for an
+Try `make elisp-demo` from a source checkout on Emacs 31 for an
 editable fixture using the real analyzer, not a mock. Put point on either
 `result` binding and observe the separate lexical groups.
 
@@ -267,7 +287,7 @@ Both LSP adapters share `quiver-lsp.el`: capability-based request selection, ref
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 99 ERT tests (real Lisp scope tests are skipped without elisp-scope); see the GitHub Actions checks for automated test and build status.
+Quiver 0.1.0 is the first public release candidate. The macOS renderer, semantic demos, Python/Eglot integration and Emacs 31 Lisp provider have been exercised in a desktop Emacs session. The source includes 99 ERT tests (real Lisp scope tests are skipped without elisp-scope), plus a real lsp-mode stdio integration test. See GitHub Actions for current automated test and build results.
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
@@ -279,7 +299,11 @@ This is an experimental first import of the working prototype, version 0.0.4. Th
 
 For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.
 
-See the implementation for the renderer, controller, provider and native module contracts. Ocotillo can use the ordinary Eglot adapter once its language server supplies the relevant standard LSP methods.
+See the implementation for the renderer, controller, provider and native module contracts. Quiver is language-agnostic when using either LSP adapter: the accuracy of arrows depends on the server's definition and occurrence responses.
+
+## Package development
+
+The proposed MELPA recipe is in [`packaging/melpa/quiver`](packaging/melpa/quiver). It includes the native source and build script but no binaries, tests, or development documentation. MELPA availability is not implied by this recipe. `make package-lint` requires package-lint; `make melpa-smoke` requires package-build and tests the recipe's file list and both snapshot and tagged package builds in an isolated temporary checkout. See [release checklist](docs/releasing.md) for the remaining publication and upstream submission steps.
 
 ## License
 

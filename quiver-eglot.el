@@ -1,5 +1,23 @@
 ;;; quiver-eglot.el --- Eglot semantic provider -*- lexical-binding: t; -*-
+;; Author: Julian Herrera <vidjuheffex@users.noreply.github.com>
+;; Assisted-by: ChatGPT:GPT-6.2
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is part of Quiver.
+;;
+;; Quiver is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; Quiver is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+;; or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+;; License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with Quiver.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
 ;; Uses Eglot's existing connection and position encoding.  No second server.
 ;; The two private Eglot functions used for parameter construction and pending
@@ -22,7 +40,8 @@ than documentHighlight because the server may search the whole workspace."
 (defvar-local quiver-eglot--last-status nil)
 
 (defun quiver-eglot--range (range &optional allow-empty)
-  "Decode RANGE with Eglot's negotiated position encoding."
+  "Decode RANGE with Eglot's negotiated position encoding.
+Non-nil ALLOW-EMPTY permits a zero-width definition."
   (quiver-lsp--range
    range
    (lambda (position)
@@ -35,6 +54,7 @@ than documentHighlight because the server may search the whole workspace."
    allow-empty))
 
 (defun quiver-eglot--query-live-p (query server)
+  "Return non-nil if QUERY still belongs to the same live SERVER."
   (quiver-lsp--query-live-p query server #'quiver-eglot--context))
 
 (defun quiver-eglot--params (query)
@@ -49,7 +69,8 @@ current point of the process buffer or move point in the source buffer."
       (eglot--TextDocumentPositionParams))))
 
 (defun quiver-eglot--send (server method params complete)
-  "Send one asynchronous request using Eglot's existing connection."
+  "Send METHOD with PARAMS on SERVER's existing JSON-RPC connection.
+Call COMPLETE with the reply or failure marker."
   (jsonrpc-async-request
    server method params
    :success-fn complete
@@ -60,7 +81,9 @@ current point of the process buffer or move point in the source buffer."
   nil)
 
 (defun quiver-eglot-provider (query deliver)
-  "Semantic provider for a buffer already managed by Eglot."
+  "Request semantic information for QUERY from its managed Eglot buffer.
+Call DELIVER with a normalized result and return a cancellation function
+when requests are outstanding."
   (with-current-buffer (quiver-query-buffer query)
     (let* ((server (quiver-eglot--context))
            (methods (and server
@@ -82,6 +105,7 @@ current point of the process buffer or move point in the source buffer."
   (and (eglot-managed-p) (eglot-current-server)))
 
 (defun quiver-eglot--disconnect ()
+  "Disable the Eglot provider when its managed buffer disconnects."
   (unless (eglot-managed-p)
     (quiver-eglot-disable)))
 

@@ -1,5 +1,23 @@
 ;;; quiver-elisp.el --- Native Emacs Lisp semantic provider -*- lexical-binding: t; -*-
+;; Author: Julian Herrera <vidjuheffex@users.noreply.github.com>
+;; Assisted-by: ChatGPT:GPT-6.2
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is part of Quiver.
+;;
+;; Quiver is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; Quiver is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+;; or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+;; License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with Quiver.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
 ;; Optional adapter for Emacs 31's elisp-scope.  Never vendor or require
 ;; the analyzer at load time, so the rest of Quiver works on Emacs 30.
@@ -64,7 +82,7 @@ and symbol shorthands can change the written spelling)."
               (error nil))))))))
 
 (defun quiver-elisp--local-role-p (role symbol)
-  "Whether ROLE denotes a written local binding that Quiver supports.
+  "Return non-nil if ROLE denotes a supported written binding of SYMBOL.
 Do not imply lexical identity for dynamically scoped variable bindings."
   (or (memq role '(function macro))
       (and lexical-binding
@@ -72,7 +90,7 @@ Do not imply lexical identity for dynamically scoped variable bindings."
            (not (special-variable-p symbol)))))
 
 (defun quiver-elisp--binding-result (events position)
-  "Normalize EVENTS (ID DEF RANGE) from one analyzer invocation.
+  "Normalize EVENTS (ID DEF RANGE) for POSITION in one analyzed form.
 IDs are meaningful only within that invocation.  A written definition
 must exist, and a source token reported with conflicting IDs is omitted."
   (let ((ids-at (make-hash-table :test 'equal))
@@ -114,7 +132,7 @@ load the code being inspected.  Preserve point, narrowing and match data."
     (save-excursion
       (save-restriction
         (widen)
-        (when-let ((bounds (quiver-elisp--form-bounds position)))
+        (when-let* ((bounds (quiver-elisp--form-bounds position)))
           (let ((events nil)
                 ;; Circular reader data has no useful written scope here.
                 (read-circle nil))
@@ -122,14 +140,14 @@ load the code being inspected.  Preserve point, narrowing and match data."
             (elisp-scope-analyze-form
              (lambda (role pos symbol id def)
                (when (and id (quiver-elisp--local-role-p role symbol))
-                 (when-let ((range (quiver-elisp--symbol-range pos symbol bounds)))
+                 (when-let* ((range (quiver-elisp--symbol-range pos symbol bounds)))
                    (push (list id def range) events)))))
             ;; The reader and syntax parser must agree about the form.
             (when (= (point) (cdr bounds))
               (quiver-elisp--binding-result events position))))))))
 
 (defun quiver-elisp-provider (query deliver)
-  "Deliver a local Emacs Lisp binding for QUERY, or nil, exactly once.
+  "Call DELIVER once with a local Emacs Lisp binding for QUERY, or nil.
 This synchronous provider runs after the controller's normal debounce.
 No server is needed.  Incomplete forms and analyzer errors fail closed."
   (let ((buffer (quiver-query-buffer query)))
@@ -182,35 +200,6 @@ On older Emacs versions or with another provider, do nothing."
              (or (null quiver-provider-function)
                  (eq quiver-provider-function #'quiver-elisp-provider))
              (quiver-elisp-available-p))
-    (quiver-elisp-enable)))
-
-;;;###autoload
-(defun quiver-elisp-demo ()
-  "Show real local scope analysis in an editable Lisp buffer."
-  (interactive)
-  (unless (quiver-elisp-available-p)
-    (user-error "This demo requires elisp-scope (Emacs 31 or newer)"))
-  (let ((buffer (generate-new-buffer "*quiver-elisp-demo*")))
-    (switch-to-buffer buffer)
-    (emacs-lisp-mode)
-    (setq-local lexical-binding t)
-    (insert ";; -*- lexical-binding: t; -*-\n"
-            ";; Move point or hover over value, result, or adjust.\n"
-            ";; The inner result is independent of the outer binding.\n\n"
-            "(defun quiver-example (value)\n"
-            "  (let* ((result (* value 2))\n"
-            "         (adjust (lambda (delta) (+ result delta))))\n"
-            "    (list result\n"
-            "          (funcall adjust value)\n"
-            "          (let ((result 10))\n"
-            "            (setq result (+ result 1))\n"
-            "            result)\n"
-            "          result)))\n")
-    (goto-char (point-min))
-    (search-forward "(result ")
-    (backward-char 4)
-    (set-buffer-modified-p nil)
-    (setq buffer-undo-list nil)
     (quiver-elisp-enable)))
 
 (provide 'quiver-elisp)

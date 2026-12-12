@@ -1,0 +1,48 @@
+# Releasing Quiver
+
+## First release
+
+- [ ] Review all changes as the human maintainer, including the AI-assisted source.
+- [ ] Ensure all CI jobs are green, including actual archive build/install and package-lint checks.
+- [ ] Review checkdoc and package-lint warnings; fix or explain relevant issues.
+- [ ] Smoke-test Eglot, Emacs Lisp, point/hover, window transitions and native rebuild in graphical macOS Emacs. The headless CI build is not a GUI test.
+- [ ] Capture a real demo GIF or screenshot and add it to the README.
+- [ ] Confirm version in quiver.el and CHANGELOG.md.
+- [ ] Merge the release preparation PR.
+- [ ] Tag the reviewed commit `v0.1.0` and push the tag.
+- [ ] Publish a GitHub release with notes and no prebuilt native binary.
+- [ ] Submit a single-recipe PR to MELPA, following its [current contributor guidelines](https://github.com/melpa/melpa/blob/master/CONTRIBUTING.org).
+
+The proposed recipe is [packaging/melpa/quiver](../packaging/melpa/quiver).
+It intentionally ships source, not prebuilt binaries. Installing the package
+must not invoke a compiler, start a language server, or load lsp-mode.
+
+## Local validation
+
+With Emacs 31.1 and separately installed package-lint, package-build, lsp-mode
+and Python 3:
+
+```sh
+make byte-compile
+make test
+make package-smoke
+make lsp-mode-test
+make package-lint
+make melpa-smoke
+```
+
+On macOS also run `make native-smoke` and the graphical demos. The MELPA smoke
+test adapts only the recipe's fetch location to an isolated local Git clone
+of the committed checkout, and adds a temporary version tag to that clone.
+It builds and installs both a snapshot and release archive in fresh Emacs
+processes, checks the native source layout and verifies optional dependencies
+stay unloaded. It never publishes a tag or modifies the repository.
+
+After the real tag exists, validate the unmodified GitHub recipe in the
+MELPA repository with `make recipes/quiver` and
+`MELPA_CHANNEL=stable make recipes/quiver`, and install the resulting archive.
+
+MELPA asks for AI-assistance attribution and substantive human review before
+submission. The source headers disclose ChatGPT assistance. Attribution is
+not a substitute for maintainer review. Upstream acceptance is a separate
+process and must not be represented as complete before approval.

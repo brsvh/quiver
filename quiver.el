@@ -1,9 +1,38 @@
-;;; quiver.el --- Native transient buffer arrows -*- lexical-binding: t; -*-
+;;; quiver.el --- Semantic binding arrows for source buffers -*- lexical-binding: t; -*-
+;; Author: Julian Herrera <vidjuheffex@users.noreply.github.com>
+;; Assisted-by: ChatGPT:GPT-6.2
 ;; SPDX-License-Identifier: GPL-3.0-or-later
-;; Version: 0.0.4
+;; URL: https://github.com/vidjuheffex/quiver
+;; Keywords: tools, languages
+;; Version: 0.1.0
 ;; Package-Requires: ((emacs "30.1"))
+
+;; This file is part of Quiver.
+;;
+;; Quiver is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; Quiver is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+;; or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+;; License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with Quiver.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
-;; Range-based renderer.  See quiver-mode.el for semantic providers.
+;; Quiver draws transient arrows from definitions to their references
+;; using semantic information from Eglot, lsp-mode or Emacs's built-in
+;; Lisp scope analyzer.  Native graphical arrows use the macOS NS port;
+;; other builds use a highlighting-only fallback.
+;;
+;; Enable the corresponding provider in its mode hook, or invoke one of
+;; the provider enable commands in an existing source buffer.  The native
+;; renderer is optional and is built only on explicit request with
+;; M-x quiver-build-native.  See the project homepage for installation,
+;; customization and platform limitations.
 ;;; Code:
 
 (require 'cl-lib)
@@ -21,7 +50,7 @@
 
 (defcustom quiver-flip-y nil
   "Invert clip-local Y coordinates when constructing native paths.
-The default was verified with the Milestone 0 macOS prototype."
+The default uses the macOS renderer's normal coordinate orientation."
   :type 'boolean)
 
 (defcustom quiver-line-width 1.8
@@ -81,6 +110,7 @@ Lanes compress when the window has insufficient room."
 (defvar quiver--native-skips 0)
 
 (defun quiver--load-native (frame)
+  "Load the optional native module for FRAME, or signal a useful error."
   (unless (and (eq system-type 'darwin) (eq (window-system frame) 'ns))
     (user-error "This renderer currently requires graphical macOS NS Emacs"))
   (unless (featurep 'quiver-native)
@@ -89,7 +119,7 @@ Lanes compress when the window has insufficient room."
     (let ((file (expand-file-name (concat "quiver-native" module-file-suffix)
                                   quiver--directory)))
       (unless (file-exists-p file)
-        (user-error "Native module not built: run make in %s" quiver--directory))
+        (user-error "Native module not built: run M-x quiver-build-native (in %s)" quiver--directory))
       (module-load file)))
   (unless (and (fboundp 'quiver-native-bind)
                (fboundp 'quiver-native-update)
@@ -111,6 +141,7 @@ its original title.  The module keeps only a weak reference to the native view."
         (set-frame-parameter frame 'title old-title)))))
 
 (defun quiver--float-vector (&rest values)
+  "Convert VALUES to a vector of floating-point numbers."
   (apply #'vector (mapcar #'float values)))
 
 (defun quiver--make-range (range buffer)
@@ -130,11 +161,13 @@ its original title.  The module keeps only a weak reference to the native view."
                                     :end (copy-marker end nil)))))
 
 (defun quiver--free-range (range)
+  "Release both markers owned by RANGE, if non-nil."
   (when range
     (set-marker (quiver--range-start range) nil)
     (set-marker (quiver--range-end range) nil)))
 
 (defun quiver--range-positions (range)
+  "Return RANGE's nonempty half-open buffer positions, or nil."
   (let ((start (marker-position (quiver--range-start range)))
         (end (marker-position (quiver--range-end range))))
     (and start end (< start end) (cons start end))))
@@ -157,8 +190,9 @@ Coordinates are relative to the window's text area, with a top-left origin."
         (list (car xy) (cdr xy) (car wh) (cdr wh))))))
 
 (defun quiver--range-rect (range window width height)
-  "Return a clip-local (LEFT TOP RIGHT BOTTOM) rectangle for RANGE.
-For now only fully visible ranges on one visual row are supported."
+  "Return RANGE's clip-local (LEFT TOP RIGHT BOTTOM) rectangle in WINDOW.
+WIDTH and HEIGHT are the clip dimensions.  Only fully visible ranges on
+one visual row are supported."
   (when-let* ((positions (quiver--range-positions range))
               (start (car positions))
               (end (cdr positions)))
@@ -178,14 +212,15 @@ For now only fully visible ranges on one visual row are supported."
                 (list left top right bottom)))))))))
 
 (defun quiver--clamp (value low high)
+  "Clamp VALUE to the inclusive interval from LOW to HIGH."
   (max low (min value high)))
 
 (defun quiver--curve (source target width height &optional index)
-  "Route a cubic from SOURCE rectangle to TARGET rectangle inside WIDTH/HEIGHT.
+  "Route a cubic from SOURCE to TARGET inside a clip of WIDTH by HEIGHT.
 Same-row arrows arc above the text (below if there is insufficient room).
-Different-row arrows approach both identifiers from an outer side.  The final
-control point is outside the target, giving the arrowhead a useful direction.
-This is a simple routing heuristic, not an obstacle-avoidance algorithm."
+Different-row arrows approach both identifiers from an outer side.  INDEX
+varies the bend for multiple arrows.  The final control point lies outside
+the target to orient the arrowhead.  This is not obstacle avoidance."
   (unless (equal source target)
     (pcase-let* ((`(,sl ,st ,sr ,sb) source)
                  (`(,tl ,tt ,tr ,tb) target)
@@ -229,18 +264,20 @@ This is a simple routing heuristic, not an obstacle-avoidance algorithm."
        (< (nth 1 a) (nth 3 b)) (< (nth 1 b) (nth 3 a))))
 
 (defun quiver--rect-less-p (a b)
-  "Lexicographic geometry order, independent of provider response order."
+  "Return non-nil if rectangle A sorts lexicographically before B.
+The geometry order is independent of provider response order."
   (cl-loop for x in a for y in b
            when (/= x y) return (< x y)))
 
 (defun quiver--target-distance (source target)
-  "Squared center distance, used to prioritize nearby visible references."
+  "Return squared center distance between SOURCE and TARGET.
+Use this distance to prioritize nearby visible references."
   (let ((dx (- (quiver--rect-mid source 0) (quiver--rect-mid target 0)))
         (dy (- (quiver--rect-mid source 1) (quiver--rect-mid target 1))))
     (+ (* dx dx) (* dy dy))))
 
 (defun quiver--ordered-targets (source targets)
-  "Deduplicate TARGETS and order by distance, then geometry.
+  "Deduplicate TARGETS and order by distance from SOURCE, then geometry.
 Do not mutate the caller's list or draw overlapping/self connections."
   (sort (delete-dups
          (cl-remove-if (lambda (rect) (quiver--rect-overlap-p source rect))
@@ -251,7 +288,8 @@ Do not mutate the caller's list or draw overlapping/self connections."
             (if (= da db) (quiver--rect-less-p a b) (< da db))))))
 
 (defun quiver--route-room (source target side width height gap inset)
-  "Available depth outside both endpoints along SIDE, after GAP and INSET."
+  "Return available depth outside SOURCE and TARGET along SIDE.
+Use clip dimensions WIDTH and HEIGHT, allowing for GAP and INSET."
   (- (pcase side
        ('top (min (nth 1 source) (nth 1 target)))
        ('bottom (- height (max (nth 3 source) (nth 3 target))))
@@ -260,10 +298,10 @@ Do not mutate the caller's list or draw overlapping/self connections."
      gap inset))
 
 (defun quiver--route-side (source target width height gap inset)
-  "Choose a usable side for SOURCE and TARGET, or nil in a cramped clip.
+  "Choose a side for SOURCE and TARGET inside WIDTH by HEIGHT.
 Same-row connections prefer above; other connections prefer the target's
-horizontal direction.  Switch sides if the preferred lane lacks room.
-Never clamp an arrow through its identifier to force a fit."
+horizontal direction.  Switch sides if the preferred lane lacks room after
+GAP and INSET.  Return nil instead of forcing an arrow through its endpoint."
   (let* ((same-row (and (< (nth 1 source) (nth 3 target))
                         (< (nth 1 target) (nth 3 source))))
          (preferred (if same-row 'top
@@ -284,18 +322,20 @@ Never clamp an arrow through its identifier to force a fit."
   (if (memq side '(top bottom)) 0 1))
 
 (defun quiver--route-bend (source target side)
-  "Scale the bend with line height and separation, within compact limits."
+  "Scale the bend between SOURCE and TARGET along SIDE.
+Keep the bend proportional to line height and separation, within compact limits."
   (let* ((axis (quiver--route-axis side))
-         (distance (abs (- (quiver--rect-mid source axis)
+         (separation (abs (- (quiver--rect-mid source axis)
                            (quiver--rect-mid target axis))))
          (line-height (max (- (nth 3 source) (nth 1 source))
                            (- (nth 3 target) (nth 1 target)))))
-    (quiver--clamp (+ (* 0.5 line-height) (* 0.16 distance)) 8.0 42.0)))
+    (quiver--clamp (+ (* 0.5 line-height) (* 0.16 separation)) 8.0 42.0)))
 
 (defun quiver--adaptive-curve (source target side depth fraction gap)
-  "A cubic with a perpendicular final tangent and a fanned source anchor.
-FRACTION is the location along SOURCE's edge, DEPTH is the lane's bend,
-and GAP keeps both endpoints outside the identifier rectangles."
+  "Construct a cubic from SOURCE to TARGET along SIDE.
+The final tangent is perpendicular to the target edge.  FRACTION is the
+location along the source edge, DEPTH is the lane's bend, and GAP keeps
+both endpoints outside the identifier rectangles."
   (let* ((axis (quiver--route-axis side))
          (edge (pcase side ('left 0) ('top 1) ('right 2) ('bottom 3)))
          (sign (if (memq side '(top left)) -1.0 1.0))
@@ -311,10 +351,11 @@ and GAP keeps both endpoints outside the identifier rectangles."
       (quiver--float-vector start from outer from outer to end to))))
 
 (defun quiver--route-group (source targets side width height gap inset)
-  "Route one side's TARGETS, ordered nearest first.
-Spread the source anchors by projected target position.  The lane spacing
-compresses to the smallest available corridor in this group rather than
-clamping every outer control point to the same boundary."
+  "Route TARGETS from SOURCE along SIDE, nearest first.
+Use clip dimensions WIDTH and HEIGHT with margins GAP and INSET.
+Fan out source anchors by projected target position.  Compress lane spacing
+to the smallest available corridor rather than clamping all control points
+to the same boundary."
   (let* ((count (length targets))
          (room (apply #'min
                       (mapcar (lambda (target)
@@ -342,16 +383,16 @@ clamping every outer control point to the same boundary."
                       source target side (+ base (* lane step)) fraction gap))))
 
 (defun quiver--route-curves (source targets width height limit)
-  "Arrange up to LIMIT visible connections from SOURCE in the given clip.
-Adaptive routing is deterministic, prioritizes nearby references and
-avoids overlapping endpoint rectangles.  It does not inspect unrelated
-glyphs for global obstacle avoidance."
+  "Arrange up to LIMIT visible connections from SOURCE to TARGETS.
+WIDTH and HEIGHT specify the clip.  Adaptive routing is deterministic,
+prioritizes nearby references and avoids overlapping endpoint rectangles.
+It does not inspect unrelated glyphs for global obstacle avoidance."
   (when (and source (> limit 0) (>= width 3) (>= height 3))
     (if (eq quiver-routing 'classic)
         (let (result)
           (dolist (target targets)
             (when (< (length result) limit)
-              (when-let ((curve (quiver--curve source target width height (length result))))
+              (when-let* ((curve (quiver--curve source target width height (length result))))
                 (push curve result))))
           (nreverse result))
       (let ((gap (max 0.5 quiver-arrow-gap))
@@ -359,7 +400,7 @@ glyphs for global obstacle avoidance."
             (count 0) groups)
         (dolist (target (quiver--ordered-targets source targets))
           (when (< count limit)
-            (when-let ((side (quiver--route-side source target width height gap inset)))
+            (when-let* ((side (quiver--route-side source target width height gap inset)))
               (push target (alist-get side groups))
               (cl-incf count))))
         (cl-loop for side in '(top bottom left right)
@@ -368,8 +409,9 @@ glyphs for global obstacle avoidance."
                                                         width height gap inset))))))
 
 (defun quiver--visible-target-rects (ranges window width height)
-  "Collect visible endpoint rectangles, cheaply excluding offscreen ranges.
-A real glyph rectangle is still required after the buffer-position check."
+  "Collect visible endpoint rectangles for RANGES in WINDOW.
+WIDTH and HEIGHT specify the clip dimensions.  Exclude offscreen ranges
+by buffer position, then require a real glyph rectangle."
   (let ((start (window-start window))
         (end (window-end window)))
     (cl-loop for range in ranges
@@ -381,7 +423,7 @@ A real glyph rectangle is still required after the buffer-position check."
              when rect collect rect)))
 
 (defun quiver--style (frame)
-  "Convert the customized stroke face to the native RGBA/width vector."
+  "Convert the stroke face in FRAME to the native RGBA/width vector."
   (let* ((name (face-foreground 'quiver-stroke frame t))
          (rgb (and name (color-values name frame))))
     (unless rgb (setq rgb '(4096 41000 62000)))
@@ -391,13 +433,15 @@ A real glyph rectangle is still required after the buffer-position check."
                          (quiver--clamp quiver-line-width 0.1 20.0))))))
 
 (defun quiver--native-hide ()
+  "Hide the overlay if the native module is loaded."
   (when (fboundp 'quiver-native-hide)
     (quiver-native-hide)))
 
 (defun quiver--paint (clip curves style flip-y)
-  "Paint CURVES and count whether the native layer changed.
-The native side checks actual backing scale and layer attachment, not just
-Lisp geometry.  Older loaded modules return t for every update."
+  "Paint CURVES within CLIP using STYLE and coordinate flag FLIP-Y.
+Count whether the native layer changed.  The native side checks actual
+backing scale and layer attachment, not just Lisp geometry.  Older loaded
+modules return t for every update."
   (let ((status (quiver-native-update clip (vconcat curves) style flip-y)))
     (if (eq status :unchanged)
         (cl-incf quiver--native-skips)
@@ -405,6 +449,7 @@ Lisp geometry.  Older loaded modules return t for every update."
     status))
 
 (defun quiver--window-valid-p (session)
+  "Return non-nil if SESSION still has a usable window and buffer."
   (let ((window (quiver--session-window session))
         (buffer (quiver--session-buffer session)))
     (and (window-live-p window) (buffer-live-p buffer)
@@ -450,7 +495,7 @@ selected.  Automatic sessions must still own the current semantic window."
 A delayed callback for EXPECTED must not touch a replacement session."
   (when (or (null expected) (eq expected quiver--session))
     (setq quiver--timer nil)
-    (when-let ((session quiver--session))
+    (when-let* ((session quiver--session))
       (let ((quiver--refreshing session))
         (condition-case err
             (when (quiver--session-ready-p session)
@@ -499,12 +544,14 @@ A delayed callback for EXPECTED must not touch a replacement session."
     (setq quiver--timer (run-at-time 0.05 nil #'quiver--refresh quiver--session))))
 
 (defun quiver--frame-deleted (frame)
+  "Clear the renderer when its owning FRAME is deleted."
   (when (and quiver--session
              (let ((window (quiver--session-window quiver--session)))
                (or (not (window-live-p window)) (eq frame (window-frame window)))))
     (quiver-clear)))
 
 (defun quiver--install-hooks (buffer)
+  "Install renderer lifecycle hooks in BUFFER."
   (with-current-buffer buffer
     (add-hook 'after-change-functions #'quiver--queue nil t)
     (add-hook 'kill-buffer-hook #'quiver-clear nil t)
@@ -583,6 +630,7 @@ Returns the session; `quiver-clear' releases it."
           (mapc #'quiver--free-range target-ranges))))))
 
 (defun quiver--range-at-point ()
+  "Return the active region or symbol range at point, or signal an error."
   (or (and (use-region-p) (cons (region-beginning) (region-end)))
       (bounds-of-thing-at-point 'symbol)
       (user-error "Select a region or place point on an identifier")))
@@ -611,29 +659,9 @@ Returns the session; `quiver-clear' releases it."
                       (list (quiver--make-range range (current-buffer))))))
       (quiver--queue))))
 
-(defun quiver-demo-refresh ()
-  "Force a redraw of the active session."
-  (interactive)
-  (when (timerp quiver--timer) (cancel-timer quiver--timer))
-  (quiver--refresh))
-
-(defun quiver-demo-flip-y ()
-  "Toggle the native path orientation for troubleshooting."
-  (interactive)
-  (setq quiver-flip-y (not quiver-flip-y))
-  (quiver-demo-refresh)
-  (message "quiver-flip-y = %s" quiver-flip-y))
-
-(defun quiver-demo-calibrate ()
-  "Toggle a fixed-coordinate curve independent of text geometry."
-  (interactive)
-  (unless quiver--session (user-error "No active arrow session"))
-  (setf (quiver--session-calibration quiver--session)
-        (not (quiver--session-calibration quiver--session)))
-  (quiver-demo-refresh))
-
-(defun quiver-demo-diagnostics ()
-  "Report Lisp and native rendering geometry in *Messages*."
+;;;###autoload
+(defun quiver-renderer-diagnostics ()
+  "Report the active renderer's Lisp and native geometry in *Messages*."
   (interactive)
   (let ((session quiver--session))
     (unless session (user-error "No active arrow session"))
@@ -646,51 +674,11 @@ Returns the session; `quiver-clear' releases it."
       (message "%s" info)
       info)))
 
-;;;###autoload
-(defun quiver-demo ()
-  "Open a disposable Scheme frame and draw two manually supplied arrows."
-  (interactive)
-  (require 'scheme)
-  (quiver--load-native (selected-frame))
-  (let ((buffer (generate-new-buffer "*quiver-demo*"))
-        (frame nil) (ranges nil) (ok nil))
-    (unwind-protect
-        (progn
-          (with-current-buffer buffer
-            (scheme-mode)
-            (insert ";; Native binding arrows — edit, click, select, scroll.\n\n"
-                    "(define (calculate x)\n"
-                    "  (let ((result (* x 2)))\n"
-                    "    (+ result result)))\n\n"
-                    ";; Scroll down to hide the arrows, back up to restore them.\n")
-            (dotimes (i 70) (insert (format ";; Scroll test %02d\n" (1+ i))))
-            (goto-char (point-min))
-            (setq ranges (cl-loop repeat 3 do (search-forward "result")
-                                  collect (cons (- (point) 6) (point))))
-            (goto-char (point-min))
-            (set-buffer-modified-p nil)
-            (setq buffer-undo-list nil))
-          (setq frame (make-frame '((width . 85) (height . 28)
-                                    (tool-bar-lines . 0) (tab-bar-lines . 0))))
-          (let ((window (frame-selected-window frame)))
-            (set-window-buffer window buffer)
-            (set-window-point window (with-current-buffer buffer (point-min)))
-            (set-window-start window (with-current-buffer buffer (point-min)))
-            (select-frame-set-input-focus frame)
-            (quiver-draw window (car ranges) (cdr ranges)))
-          (setq ok t))
-      (unless ok
-        (when (frame-live-p frame) (delete-frame frame))
-        (when (buffer-live-p buffer) (kill-buffer buffer))))))
-
 (autoload 'quiver-build-native "quiver-build" nil t)
 (autoload 'quiver-mode "quiver-mode" nil t)
-(autoload 'quiver-semantic-demo "quiver-mock" nil t)
-(autoload 'quiver-routing-demo "quiver-mock" nil t)
 (autoload 'quiver-elisp-enable "quiver-elisp" nil t)
 (autoload 'quiver-elisp-disable "quiver-elisp" nil t)
 (autoload 'quiver-elisp-setup "quiver-elisp" nil nil)
-(autoload 'quiver-elisp-demo "quiver-elisp" nil t)
 
 (autoload 'quiver-lsp-mode-setup "quiver-lsp-mode" nil nil)
 (autoload 'quiver-lsp-mode-enable "quiver-lsp-mode" nil t)

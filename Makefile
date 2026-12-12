@@ -1,17 +1,24 @@
 EMACS ?= emacs
-.PHONY: all test byte-compile package-smoke lsp-mode-test native-smoke demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
+.PHONY: all test byte-compile package-smoke package-lint melpa-smoke lsp-mode-test native-smoke demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
 all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
 test:
-	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-lsp-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
+	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -L examples -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-lsp-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
 
 byte-compile:
-	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver.el quiver-mode.el quiver-build.el quiver-lsp.el quiver-eglot.el quiver-lsp-mode.el quiver-mock.el quiver-elisp.el
+	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver.el quiver-mode.el quiver-build.el quiver-lsp.el quiver-eglot.el quiver-lsp-mode.el quiver-elisp.el
 
 # Exercise package.el's VC installation and generated autoloads in isolation.
 package-smoke:
 	"$(EMACS)" -Q --batch -l tests/quiver-package-smoke.el
+
+# Release checks; dependencies are installed explicitly, not by Quiver.
+package-lint:
+	"$(EMACS)" -Q --batch -l tests/quiver-package-lint.el
+
+melpa-smoke:
+	"$(EMACS)" -Q --batch -l tests/quiver-melpa-smoke.el
 
 # Optional real-client integration. Install lsp-mode separately.
 lsp-mode-test:
@@ -22,19 +29,19 @@ native-smoke: all
 	"$(EMACS)" -Q --batch -L . --eval '(progn (require (quote cl-lib)) (module-load (expand-file-name (concat "quiver-native" module-file-suffix))) (unless (and (featurep (quote quiver-native)) (cl-every (function fboundp) (quote (quiver-native-bind quiver-native-update quiver-native-hide quiver-native-clear quiver-native-inspect)))) (error "Native module registration failed")))'
 
 demo: all
-	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(quiver-semantic-demo)'
+	"$(EMACS)" -Q -L . -l examples/quiver-mock.el --eval '(quiver-semantic-demo)'
 
 manual-demo: all
-	"$(EMACS)" -Q -L . -l quiver.el --eval '(quiver-demo)'
+	"$(EMACS)" -Q -L . -l examples/quiver-demos.el --eval '(quiver-demo)'
 
 routing-demo: all
-	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(quiver-routing-demo)'
+	"$(EMACS)" -Q -L . -l examples/quiver-mock.el --eval '(quiver-routing-demo)'
 
 elisp-demo: all
-	"$(EMACS)" -Q -L . -l quiver-elisp.el --eval '(quiver-elisp-demo)'
+	"$(EMACS)" -Q -L . -l examples/quiver-demos.el --eval '(quiver-elisp-demo)'
 
 highlight-demo:
-	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(setq quiver-backend (quote highlight))' --eval '(quiver-semantic-demo)'
+	"$(EMACS)" -Q -L . -l examples/quiver-mock.el --eval '(setq quiver-backend (quote highlight))' --eval '(quiver-semantic-demo)'
 
 # Open a real Python file; start any installed Python LSP server with M-x eglot.
 eglot-demo: all

@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # purcell/setup-emacs, pinned to the inspected revision.
@@ -50,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: purcell/setup-emacs@34c6ded44899fd1bf74d2889558befd1750e61a7
@@ -69,3 +69,33 @@ jobs:
             (package-install (quote lsp-mode)))'
       - name: Test real client with stdio fixture
         run: make lsp-mode-test
+
+  packaging:
+    name: MELPA packaging and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: purcell/setup-emacs@34c6ded44899fd1bf74d2889558befd1750e61a7
+        with:
+          version: '31.1'
+      - name: Install release-check tools
+        run: |
+          emacs -Q --batch --eval '(progn
+            (require (quote package))
+            (setq package-archives (quote (("gnu" . "https://elpa.gnu.org/packages/")
+                                           ("nongnu" . "https://elpa.nongnu.org/nongnu/")
+                                           ("melpa-stable" . "https://stable.melpa.org/packages/")))
+                  package-native-compile nil)
+            (package-initialize)
+            (package-refresh-contents)
+            (package-install (quote package-lint))
+            (package-install (quote package-build)))'
+      - name: Build and install MELPA archives
+        run: make melpa-smoke
+      - name: Check package and docstrings
+        if: success() || failure()
+        run: make package-lint

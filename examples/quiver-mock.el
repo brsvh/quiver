@@ -1,5 +1,25 @@
 ;;; quiver-mock.el --- Deterministic semantic demonstration -*- lexical-binding: t; -*-
+;; Author: Julian Herrera <vidjuheffex@users.noreply.github.com>
+;; Assisted-by: ChatGPT:GPT-6.2
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is part of Quiver.
+;;
+;; Quiver is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; Quiver is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+;; or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+;; License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with Quiver.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+;; Deterministic demonstrations for the renderer and semantic controller.
 ;;; Code:
 (require 'quiver-mode)
 
@@ -7,7 +27,7 @@
 (defvar-local quiver-mock--tick nil)
 
 (defun quiver-mock-provider (query deliver)
-  "Return an explicitly supplied binding from an unchanged fixture.
+  "Call DELIVER with a fixture binding for QUERY if the text is unchanged.
 This is a test double, not a Scheme parser or a textual search provider."
   (with-current-buffer (quiver-query-buffer query)
     (funcall deliver
@@ -18,7 +38,6 @@ This is a test double, not a Scheme parser or a textual search provider."
                            quiver-mock--bindings))))
   nil)
 
-;;;###autoload
 (defun quiver-semantic-demo ()
   "Demonstrate semantic selection using two independent fixture bindings."
   (interactive)
@@ -58,7 +77,6 @@ This is a test double, not a Scheme parser or a textual search provider."
     (backward-char 3)
     (quiver-mode 1)))
 
-;;;###autoload
 (defun quiver-routing-demo ()
   "Open a deterministic dense-binding fixture for comparing arrow routing.
 No language server or evaluation of the Scheme source is required."

@@ -31,7 +31,7 @@
                      (package-initialize)
                      (dolist (command '(quiver-mode quiver-eglot-setup
                                        quiver-build-native quiver-elisp-enable
-                                       quiver-elisp-setup quiver-elisp-demo
+                                       quiver-elisp-setup quiver-renderer-diagnostics
                                        quiver-lsp-mode-setup quiver-lsp-mode-enable))
                        (unless (autoloadp (symbol-function command))
                          (error "Missing autoload: %S" command)))
@@ -45,6 +45,11 @@
                      (unless (and (featurep 'quiver-mode)
                                   (not (featurep 'quiver-native)))
                        (error "Optional native renderer loaded unexpectedly"))
+                     (dolist (command '(quiver-demo quiver-demo-refresh quiver-demo-flip-y
+                                         quiver-demo-calibrate quiver-demo-diagnostics
+                                         quiver-semantic-demo quiver-routing-demo quiver-elisp-demo))
+                        (when (commandp command)
+                          (error "Unexpected developer-only command: %S" command)))
                      (message "Quiver package-vc smoke test passed")))
                  (status
                   (call-process

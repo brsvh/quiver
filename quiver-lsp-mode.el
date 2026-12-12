@@ -1,5 +1,23 @@
 ;;; quiver-lsp-mode.el --- Optional lsp-mode semantic provider -*- lexical-binding: t; -*-
+;; Author: Julian Herrera <vidjuheffex@users.noreply.github.com>
+;; Assisted-by: ChatGPT:GPT-6.2
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is part of Quiver.
+;;
+;; Quiver is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; Quiver is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+;; or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+;; License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with Quiver.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
 ;; Reuse lsp-mode's existing connection without loading it as a dependency.
 ;; Client-private APIs are confined here (inspected lsp-mode 10.0.0).
@@ -63,6 +81,7 @@ our conversions; never change the client's buffer-local settings."
     (_ nil)))
 
 (defun quiver-lsp-mode--methods (workspace)
+  "Return the supported semantic request methods for WORKSPACE."
   (let ((lsp--cur-workspace workspace))
     (quiver-lsp--methods
      (lsp-feature? "textDocument/definition")
@@ -71,7 +90,8 @@ our conversions; never change the client's buffer-local settings."
      quiver-lsp-mode-reference-fallback)))
 
 (defun quiver-lsp-mode--params (query workspace codec)
-  "Flush pending client edits and construct parameters at QUERY's point."
+  "Flush pending edits for WORKSPACE and build parameters at QUERY's point.
+CODEC supplies the negotiated position conversion functions."
   (let ((lsp--cur-workspace workspace))
     (save-excursion
       (save-restriction
@@ -83,6 +103,7 @@ our conversions; never change the client's buffer-local settings."
                 :position (lsp--point-to-position (quiver-query-position query))))))))
 
 (defun quiver-lsp-mode--range (range codec &optional allow-empty)
+  "Decode RANGE with CODEC; allow zero width if ALLOW-EMPTY is non-nil."
   (let ((lsp--position-column-function (car codec))
         (lsp--move-to-column-function (cdr codec)))
     (quiver-lsp--range
@@ -93,8 +114,9 @@ our conversions; never change the client's buffer-local settings."
      #'lsp--point-to-position allow-empty)))
 
 (defun quiver-lsp-mode--send (workspace method params complete)
-  "Dispatch one request with a unique token and a bounded lifetime.
-Return a cancellation function.  The shared collector discards late replies."
+  "Dispatch METHOD with PARAMS in WORKSPACE and call COMPLETE once.
+Use a unique request token and a bounded lifetime.  Return a cancellation
+function.  The shared collector discards late replies."
   (let ((token (make-symbol "quiver-lsp-request"))
         (timer nil)
         (finished nil))
@@ -126,7 +148,8 @@ Return a cancellation function.  The shared collector discards late replies."
       #'abort)))
 
 (defun quiver-lsp-mode-provider (query deliver)
-  "Semantic provider for an ordinary buffer already managed by lsp-mode."
+  "Request semantic information for QUERY in its lsp-mode managed buffer.
+Call DELIVER with the result and return a cancellation function when pending."
   (with-current-buffer (quiver-query-buffer query)
     (let* ((workspace (quiver-lsp-mode--context))
            (codec (and workspace (quiver-lsp-mode--encoding-functions workspace)))
@@ -170,6 +193,7 @@ A different Quiver provider is never replaced automatically."
   (quiver-mode 1))
 
 (defun quiver-lsp-mode--disconnect ()
+  "Disable the lsp-mode provider when its managed buffer disconnects."
   (unless (bound-and-true-p lsp-managed-mode)
     (quiver-lsp-mode-disable)))
 
