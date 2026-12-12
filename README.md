@@ -137,14 +137,16 @@ The Eglot adapter uses standard asynchronous definition and document-highlight r
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 38 ERT tests; see the GitHub Actions checks for automated test and build status.
+This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 47 ERT tests; see the GitHub Actions checks for automated test and build status.
 
-- One active editor window across the session; no simultaneous or cross-file arrows.
+- One active editor window across the session; no simultaneous or cross-file arrows. Automatic annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and heuristic Bézier routing.
 - Initial native view selection uses temporary frame-title matching, then a weak view reference.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests.
 - Stale replies are discarded, but server-side request cancellation is not implemented.
 - Linux and Windows have highlighting fallback only.
+
+For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.
 
 See the implementation for the renderer, controller, provider and native module contracts. Ocotillo can use the ordinary Eglot adapter once its language server supplies the relevant standard LSP methods.
 
