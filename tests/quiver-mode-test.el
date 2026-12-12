@@ -9,7 +9,13 @@
              (quiver--active nil)
              (quiver--managed-buffers nil)
              (quiver--observe-timer nil)
-             (quiver--workspace-generation 0))
+             (quiver--workspace-generation 0)
+             (quiver-activation 'point)
+             (quiver--hover-timer nil)
+             (quiver--hover-interval nil)
+             (quiver--hover-owner nil)
+             (quiver--hover-source nil)
+             (quiver--hover-last-sample nil))
          (set-window-buffer (selected-window) (current-buffer))
          (insert "foo foo bar foo foo")
          (goto-char 2)
@@ -443,3 +449,147 @@
      (quiver-mode -1)
      (should-not quiver--cache)
      (should-not quiver--cache-query))))
+
+(defun quiver-test--posn (window position &optional area object offset size)
+  "Construct a mouse position list like `posn-at-x-y' returns."
+  (list window (or area position) '(20 . 20) 0 object position
+        '(1 . 1) nil (or offset '(2 . 3)) (or size '(8 . 16))))
+
+(ert-deftest quiver-hover-hit-rejects-nontext-and-virtual-space ()
+  (quiver-test--with-buffer
+   (let ((window (selected-window)))
+     (should (= 2 (quiver--hover-hit window (quiver-test--posn window 2))))
+     (should-not (quiver--hover-hit window (quiver-test--posn window 4)))
+     (should-not (quiver--hover-hit window (quiver-test--posn window (point-max))))
+     (should-not (quiver--hover-hit window (quiver-test--posn window 2 'mode-line)))
+     (should-not (quiver--hover-hit window (quiver-test--posn window 2 nil '("label" . 0))))
+     (should-not (quiver--hover-hit window (quiver-test--posn window 2 nil nil '(9 . 3))))
+     (should-not (quiver--hover-hit window (quiver-test--posn window 2 nil nil '(2 . 16))))
+     (should-not (quiver--hover-hit window (quiver-test--posn (split-window-below) 2))))))
+
+(defmacro quiver-test--with-pointer (&rest body)
+  "Exercise hover input with deterministic samples, even in batch Emacs."
+  `(quiver-test--with-buffer
+    (let ((pointer 2))
+      (cl-letf (((symbol-function 'quiver--hover-enabled-p)
+                 (lambda (_window) (memq quiver-activation '(hover both))))
+                ((symbol-function 'quiver--mouse-sample)
+                 (lambda () pointer))
+                ((symbol-function 'quiver--hover-position)
+                 (lambda (_window sample) sample)))
+        (setq quiver-provider-function #'quiver-test--cache-provider)
+        ,@body))))
+
+(ert-deftest quiver-hover-inspects-without-moving-point ()
+  (quiver-test--with-pointer
+   (setq quiver-activation 'hover pointer 14)
+   (let ((before (point)) (window (selected-window)))
+     (quiver-mode 1)
+     (should (eq 'hover (quiver-query-activation
+                         (quiver--controller-query quiver--active))))
+     (quiver-test--request-now)
+     (should (equal '(13 . 16)
+                    (quiver-result-definition (quiver--controller-result quiver--active))))
+     (should (= before (point)))
+     (should (= before (window-point window)))
+     (should (eq window (selected-window)))
+     (should (timerp quiver--hover-timer)))))
+
+(ert-deftest quiver-hover-leaving-text-clears-and-reuses-cache ()
+  (quiver-test--with-pointer
+   (setq quiver-activation 'hover)
+   (quiver-mode 1)
+   (quiver-test--request-now)
+   (let ((overlays (quiver--controller-overlays quiver--active)))
+     (setq pointer nil)
+     (quiver--hover-tick)
+     (should-not quiver--active)
+     (dolist (overlay overlays) (should-not (overlay-buffer overlay))))
+   (setq pointer 6)
+   (quiver--observe)
+   (should (quiver--controller-completed quiver--active))
+   (should (= 1 quiver--requests))
+   (should (= 1 quiver--cache-hits))))
+
+(ert-deftest quiver-hover-rejects-reply-before-next-pointer-poll ()
+  (quiver-test--with-pointer
+   (setq quiver-activation 'hover)
+   (let ((callback nil) (cancellations 0))
+     (setq quiver-provider-function
+           (lambda (_query deliver)
+             (setq callback deliver)
+             (lambda () (cl-incf cancellations))))
+     (quiver-mode 1)
+     (quiver-test--request-now)
+     ;; The pointer moved, but the periodic observer has not run yet.
+     (setq pointer 14)
+     (funcall callback (make-quiver-result :definition '(1 . 4)
+                                          :references '((5 . 8))))
+     (should-not (quiver--controller-result quiver--active))
+     (should-not quiver--cache)
+     (quiver--observe)
+     (should (= 1 cancellations))
+     (should (= 14 (quiver-query-position
+                    (quiver--controller-query quiver--active)))))))
+
+(ert-deftest quiver-hover-combined-command-and-mouse-handoff ()
+  (quiver-test--with-pointer
+   (setq quiver-activation 'both pointer 14)
+   (quiver-mode 1)
+   (quiver-test--request-now)
+   (should (= 2 (quiver-query-position (quiver--controller-query quiver--active))))
+   (quiver--observe)
+   (should (= 1 quiver--requests))
+   (setq pointer 17)
+   (quiver--observe)
+   (quiver-test--request-now)
+   (should (= 17 (quiver-query-position (quiver--controller-query quiver--active))))
+   (goto-char 6)
+   (quiver--post-command)
+   (should (eq 'point (quiver-query-activation
+                         (quiver--controller-query quiver--active))))
+   (should (quiver--controller-completed quiver--active))
+   (quiver--observe)
+   (should (= 6 (quiver-query-position (quiver--controller-query quiver--active))))
+   (should (= 2 quiver--requests))
+   (setq pointer 14)
+   (quiver--observe)
+   (should (eq 'hover (quiver-query-activation
+                         (quiver--controller-query quiver--active))))
+   (should (= 2 quiver--requests))))
+
+(ert-deftest quiver-hover-terminal-falls-back-to-point ()
+  (quiver-test--with-buffer
+   (setq quiver-activation 'hover
+         quiver-provider-function #'quiver-test--cache-provider)
+   (cl-letf (((symbol-function 'quiver--hover-enabled-p) (lambda (_) nil)))
+     (quiver-mode 1)
+     (should-not quiver--hover-timer)
+     (should (eq 'point (quiver-query-activation
+                         (quiver--controller-query quiver--active)))))))
+
+(ert-deftest quiver-hover-polling-stops-on-mode-change-and-disable ()
+  (quiver-test--with-pointer
+   (setq quiver-activation 'hover)
+   (quiver-mode 1)
+   (should (timerp quiver--hover-timer))
+   (setq quiver-activation 'point)
+   (quiver--observe)
+   (should-not quiver--hover-timer)
+   (should-not quiver--hover-owner)
+   (setq quiver-activation 'both)
+   (quiver--observe)
+   (should (timerp quiver--hover-timer))
+   (quiver-mode -1)
+   (should-not quiver--hover-timer)
+   (should-not quiver--hover-owner)))
+
+(ert-deftest quiver-hover-does-not-sample-during-mouse-tracking ()
+  (quiver-test--with-pointer
+   (setq quiver-activation 'hover)
+   (quiver-mode 1)
+   (let ((track-mouse t))
+     (cl-letf (((symbol-function 'quiver--mouse-sample)
+                (lambda () (ert-fail "Sampled during mouse tracking"))))
+       (should-not (quiver--input-target (selected-window)))
+       (quiver--hover-tick)))))
