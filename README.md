@@ -26,6 +26,25 @@ Native rendering is optional; the Lisp package and highlighting fallback do not 
 The explicit files directive includes the build script and preserves the
 native source directory. Without it, straight may install only Lisp files.
 
+### lsp-mode (optional)
+
+If you use the third-party `lsp-mode` client instead of Eglot, add
+`(lsp-managed-mode . quiver-lsp-mode-setup)` to Quiver's `use-package`
+`:hook`, or use:
+
+```elisp
+(add-hook 'lsp-managed-mode-hook #'quiver-lsp-mode-setup)
+```
+
+Use `M-x quiver-lsp-mode-enable` in an already managed buffer and
+`M-x quiver-lsp-mode-disable` to remove the adapter. It shares the existing
+connection and never installs or starts a server. The hook does not load
+lsp-mode or replace another Quiver provider. The adapter uses the position
+codecs introduced in lsp-mode 10; Emacs 30+ remains supported. Only ordinary
+buffers with one initialized workspace are eligible; multi-server and
+virtual-document buffers are skipped rather than mixing semantic identities
+or coordinate systems. Use `M-x quiver-lsp-mode-diagnostics` to check eligibility.
+
 ### Built-in package.el (Emacs 30+)
 
 ```elisp
@@ -107,6 +126,7 @@ are headless. GUI geometry and mouse interaction remain manual tests.
 - Faces: `quiver-definition`, `quiver-reference`, `quiver-stroke`.
 - `quiver-eglot-reference-fallback`: use references if document highlights are unsupported; disable if workspace queries are too expensive.
 - `quiver-eglot-request-timeout`: seconds per semantic request, default 3.
+- `quiver-lsp-mode-reference-fallback`, `quiver-lsp-mode-request-timeout`: equivalent settings for lsp-mode.
 
 ### Mouse hover
 
@@ -243,17 +263,18 @@ Use actual half-open buffer positions. Interactive commands `quiver-mark-source`
 
 A provider receives a `quiver-query` containing the buffer, selected window, point, modification tick and provider identity, plus cache-context metadata. It calls `deliver` once with a `quiver-result` or nil. All ranges are half-open integer Emacs buffer positions in the query buffer. A definition is optional; references without a local definition are highlighted. The queried point must be within a reported range. A synchronous provider returns nil after delivering; an asynchronous provider can return a zero-argument cancellation function and deliver later on the Emacs main thread. Results are rejected after edits, relevant context changes, cancellation or mode disable. Providers must not modify the buffer. Providers can set the buffer-local `quiver-provider-context-function` to return a cheap, stable, eq-comparable connection or revision token. Set `:uncacheable t` in a `quiver-result` for partial or transient results that should not be reused.
 
-The Eglot adapter uses standard asynchronous definition and document-highlight requests (or references as a fallback), synchronizes pending edits, and converts negotiated LSP position encodings. External and ambiguous definitions are highlights-only. It shares the existing Eglot session. Two private Eglot helpers are isolated in the adapter; future Eglot versions may require compatibility updates.
+Both LSP adapters share `quiver-lsp.el`: capability-based request selection, reference fallback parameters, plist/hash-table response normalization, range round-trip validation, local/ambiguous definition filtering, asynchronous collection, stale-result rejection and deferred delivery. Client adapters handle connection identity, pending edits, negotiated coordinate conversion and transport. They reuse the existing client session. Eglot uses logical cancellation; lsp-mode additionally cancels outstanding transport requests by unique token and enforces per-request timeouts. Client-private helpers are isolated in their respective adapters. Future client releases may require compatibility updates. `make lsp-mode-test` exercises the real lsp-mode client over stdio with a deterministic Python 3 fixture; install lsp-mode separately to run it.
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 90 ERT tests (real Lisp scope tests are skipped without elisp-scope); see the GitHub Actions checks for automated test and build status.
+This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 99 ERT tests (real Lisp scope tests are skipped without elisp-scope); see the GitHub Actions checks for automated test and build status.
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
 - Initial native view selection uses temporary frame-title matching, then a weak view reference.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
-- Stale replies are discarded, but server-side request cancellation is not implemented.
+- Stale replies are discarded. Eglot cancellation is logical only; lsp-mode requests additionally use cancellation tokens.
+- lsp-mode currently requires version 10's position codecs and one ordinary workspace. It honors explicit UTF-8/16/32 and the protocol's UTF-16 default for Quiver queries, without changing the client's own settings or document synchronization. If a client sends incorrect incremental updates, Quiver cannot repair them.
 - Linux and Windows have highlighting fallback only.
 
 For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.

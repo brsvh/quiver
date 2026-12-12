@@ -44,3 +44,28 @@ jobs:
       - name: Build and load native module
         if: runner.os == 'macOS'
         run: make native-smoke
+
+  lsp-mode:
+    name: lsp-mode / real transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: purcell/setup-emacs@34c6ded44899fd1bf74d2889558befd1750e61a7
+        with:
+          version: '31.1'
+      - name: Install optional lsp-mode client
+        run: |
+          emacs -Q --batch --eval '(progn
+            (require (quote package))
+            (setq package-archives (quote (("gnu" . "https://elpa.gnu.org/packages/")
+                                           ("nongnu" . "https://elpa.nongnu.org/nongnu/")
+                                           ("melpa-stable" . "https://stable.melpa.org/packages/")))
+                  package-native-compile nil)
+            (package-initialize)
+            (package-refresh-contents)
+            (package-install (quote lsp-mode)))'
+      - name: Test real client with stdio fixture
+        run: make lsp-mode-test

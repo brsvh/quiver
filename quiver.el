@@ -692,5 +692,10 @@ Returns the session; `quiver-clear' releases it."
 (autoload 'quiver-elisp-setup "quiver-elisp" nil nil)
 (autoload 'quiver-elisp-demo "quiver-elisp" nil t)
 
+(autoload 'quiver-lsp-mode-setup "quiver-lsp-mode" nil nil)
+(autoload 'quiver-lsp-mode-enable "quiver-lsp-mode" nil t)
+(autoload 'quiver-lsp-mode-disable "quiver-lsp-mode" nil t)
+(autoload 'quiver-lsp-mode-diagnostics "quiver-lsp-mode" nil t)
+
 (provide 'quiver)
 ;;; quiver.el ends here

@@ -31,13 +31,17 @@
                      (package-initialize)
                      (dolist (command '(quiver-mode quiver-eglot-setup
                                        quiver-build-native quiver-elisp-enable
-                                       quiver-elisp-setup quiver-elisp-demo))
+                                       quiver-elisp-setup quiver-elisp-demo
+                                       quiver-lsp-mode-setup quiver-lsp-mode-enable))
                        (unless (autoloadp (symbol-function command))
                          (error "Missing autoload: %S" command)))
                      (require 'quiver-build)
                      (quiver-build--script quiver--directory)
                      (require 'quiver-eglot)
                      (require 'quiver-elisp)
+                     (require 'quiver-lsp-mode)
+                     (when (featurep 'lsp-mode)
+                       (error "Optional lsp-mode dependency loaded unexpectedly"))
                      (unless (and (featurep 'quiver-mode)
                                   (not (featurep 'quiver-native)))
                        (error "Optional native renderer loaded unexpectedly"))

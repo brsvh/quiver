@@ -2,6 +2,15 @@
 (require 'ert)
 (require 'quiver-eglot)
 
+(defun quiver-test--normalize (responses uri method)
+  (quiver-lsp--normalize responses uri method #'quiver-eglot--range))
+(defun quiver-test--definition (response uri occurrences)
+  (quiver-lsp--definition response uri occurrences #'quiver-eglot--range))
+(defun quiver-test--occurrences (response method uri)
+  (quiver-lsp--occurrences response method uri #'quiver-eglot--range))
+(defun quiver-test--methods (definition highlights references)
+  (quiver-lsp--methods definition highlights references quiver-eglot-reference-fallback))
+
 (defconst quiver-test--uri "file:///tmp/quiver-example.py")
 (defconst quiver-test--external-uri "file:///tmp/external.py")
 
@@ -30,7 +39,7 @@
                                 (vector (quiver-test--highlight 0 3)
                                         (quiver-test--highlight 4 7)
                                         (quiver-test--highlight 4 7)))))
-          (result (quiver-eglot--normalize response quiver-test--uri
+          (result (quiver-test--normalize response quiver-test--uri
                                                    :textDocument/documentHighlight)))
      (should (equal (quiver-result-definition result) '(1 . 4)))
      (should (equal (quiver-result-references result) '((5 . 8)))))))
@@ -40,19 +49,19 @@
    (let ((link (list :targetUri quiver-test--uri
                      :targetRange (quiver-test--lsp-range 0 11)
                      :targetSelectionRange (quiver-test--lsp-range 0 3))))
-     (should (equal '(1 . 4) (quiver-eglot--definition (vector link) quiver-test--uri nil))))))
+     (should (equal '(1 . 4) (quiver-test--definition (vector link) quiver-test--uri nil))))))
 
 (ert-deftest quiver-eglot-refines-empty-definition-from-occurrence ()
   (quiver-test--eglot-buffer
-   (should (equal '(1 . 4) (quiver-eglot--definition
+   (should (equal '(1 . 4) (quiver-test--definition
                            (vector (quiver-test--location 0 0))
                            quiver-test--uri '((1 . 4) (5 . 8)))))
-   (should-not (quiver-eglot--definition
+   (should-not (quiver-test--definition
                 (vector (quiver-test--location 0 0)) quiver-test--uri '((5 . 8))))))
 
 (ert-deftest quiver-eglot-external-definition-only-highlights ()
   (quiver-test--eglot-buffer
-   (let* ((result (quiver-eglot--normalize
+   (let* ((result (quiver-test--normalize
                    (list (cons :textDocument/definition
                                (quiver-test--location 0 3 quiver-test--external-uri))
                          (cons :textDocument/documentHighlight
@@ -65,14 +74,14 @@
   (quiver-test--eglot-buffer
    (let ((local (quiver-test--location 0 3))
          (remote (quiver-test--location 0 3 quiver-test--external-uri)))
-     (should-not (quiver-eglot--definition (vector local remote) quiver-test--uri nil))
-     (should-not (quiver-eglot--definition (vector local (quiver-test--location 4 7)) quiver-test--uri nil))
-     (should (equal '(1 . 4) (quiver-eglot--definition (vector local local) quiver-test--uri nil))))))
+     (should-not (quiver-test--definition (vector local remote) quiver-test--uri nil))
+     (should-not (quiver-test--definition (vector local (quiver-test--location 4 7)) quiver-test--uri nil))
+     (should (equal '(1 . 4) (quiver-test--definition (vector local local) quiver-test--uri nil))))))
 
 (ert-deftest quiver-eglot-references-filter-other-files ()
   (quiver-test--eglot-buffer
    (should (equal '((1 . 4) (5 . 8))
-                  (quiver-eglot--occurrences
+                  (quiver-test--occurrences
                    (vector (quiver-test--location 0 3)
                            (quiver-test--location 4 7 quiver-test--external-uri)
                            (quiver-test--location 4 7))
@@ -103,17 +112,17 @@
 (ert-deftest quiver-eglot-method-selection ()
   (let ((quiver-eglot-reference-fallback t))
     (should (equal '(:textDocument/definition :textDocument/documentHighlight)
-                   (quiver-eglot--methods t t t)))
+                   (quiver-test--methods t t t)))
     (should (equal '(:textDocument/definition :textDocument/references)
-                   (quiver-eglot--methods t nil t)))
-    (should (equal '(:textDocument/documentHighlight) (quiver-eglot--methods nil t nil)))
-    (should-not (quiver-eglot--methods nil nil nil)))
+                   (quiver-test--methods t nil t)))
+    (should (equal '(:textDocument/documentHighlight) (quiver-test--methods nil t nil)))
+    (should-not (quiver-test--methods nil nil nil)))
   (let ((quiver-eglot-reference-fallback nil))
-    (should (equal '(:textDocument/definition) (quiver-eglot--methods t nil t)))))
+    (should (equal '(:textDocument/definition) (quiver-test--methods t nil t)))))
 
 (ert-deftest quiver-eglot-collects-out-of-order-once ()
   (let ((callbacks nil) (received nil))
-    (quiver-eglot--collect
+    (quiver-lsp--collect
      '(:definition :highlight)
      (lambda (method callback) (push (cons method callback) callbacks))
      (lambda (responses) (push responses received)))
@@ -127,7 +136,7 @@
 
 (ert-deftest quiver-eglot-collector-cancellation ()
   (let ((callbacks nil) (calls 0))
-    (let ((cancel (quiver-eglot--collect
+    (let ((cancel (quiver-lsp--collect
                    '(:definition :highlight)
                    (lambda (_method callback) (push callback callbacks))
                    (lambda (_) (cl-incf calls)))))
@@ -138,7 +147,7 @@
 
 (ert-deftest quiver-eglot-collector-partial-failure ()
   (let ((received nil))
-    (quiver-eglot--collect
+    (quiver-lsp--collect
      '(:definition :highlight)
      (lambda (method callback)
        (if (eq method :definition) (error "Connection closed")
@@ -175,7 +184,7 @@
 (ert-deftest quiver-eglot-partial-results-are-transient ()
   (quiver-test--eglot-buffer
    (let ((result
-          (quiver-eglot--normalize
+          (quiver-test--normalize
            (list (cons :textDocument/definition :quiver-request-failed)
                  (cons :textDocument/documentHighlight
                        (vector (quiver-test--highlight 0 3)
