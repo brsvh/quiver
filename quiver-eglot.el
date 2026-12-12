@@ -103,8 +103,11 @@ same start.  Never infer a binding from a matching identifier spelling."
          (definition (quiver-eglot--definition
                       (cdr (assq :textDocument/definition responses)) uri occurrences)))
     (when (or definition occurrences)
-      (make-quiver-result :definition definition
-                                 :references (remove definition occurrences)))))
+      (make-quiver-result
+       :definition definition :references (remove definition occurrences)
+       :uncacheable (cl-some (lambda (reply)
+                              (eq (cdr reply) :quiver-request-failed))
+                            responses)))))
 
 (defun quiver-eglot--methods (definition highlights references)
   "Choose request methods from advertised capabilities."
@@ -116,7 +119,8 @@ same start.  Never infer a binding from a matching identifier spelling."
 (defun quiver-eglot--collect (methods dispatch deliver)
   "Dispatch METHODS, collect replies in any order and DELIVER once.
 DISPATCH takes a method and one-argument completion callback.  Errors and
-timeouts are represented by nil replies.  Return a logical cancel function;
+timeouts are represented by a distinct failure marker so partial results
+can be displayed without caching.  Return a logical cancel function;
 Eglot's public async JSON-RPC API does not return a cancellable request ID."
   (let ((responses nil) (finished nil) (remaining (length methods)))
     (cl-labels ((complete (method value)
@@ -132,7 +136,7 @@ Eglot's public async JSON-RPC API does not return a cancellable request ID."
           (let ((key method))
             (condition-case nil
                 (funcall dispatch key (lambda (value) (complete key value)))
-              (error (complete key nil)))))))
+              (error (complete key :quiver-request-failed)))))))
     (lambda () (setq finished t responses nil))))
 
 (defun quiver-eglot--query-live-p (query server)
@@ -156,15 +160,15 @@ current point of the process buffer or move point in the source buffer."
       (eglot--TextDocumentPositionParams))))
 
 (defun quiver-eglot--send (server method params complete)
-  "Send one asynchronous request; COMPLETE receives its result or nil."
+  "Send one asynchronous request; COMPLETE receives its result or a failure marker."
   (jsonrpc-async-request
    server method
    (if (eq method :textDocument/references)
        (append params '(:context (:includeDeclaration t)))
      params)
    :success-fn complete
-   :error-fn (lambda (_error) (funcall complete nil))
-   :timeout-fn (lambda () (funcall complete nil))
+   :error-fn (lambda (_error) (funcall complete :quiver-request-failed))
+   :timeout-fn (lambda () (funcall complete :quiver-request-failed))
    :timeout quiver-eglot-request-timeout))
 
 (defun quiver-eglot-provider (query deliver)
@@ -222,6 +226,10 @@ occurrence requests run independently and may finish in either order."
             (funcall cancel)
             (when (timerp timer) (cancel-timer timer))))))))
 
+(defun quiver-eglot--context ()
+  "Identify the current Eglot connection for semantic cache invalidation."
+  (and (eglot-managed-p) (eglot-current-server)))
+
 (defun quiver-eglot--disconnect ()
   (unless (eglot-managed-p)
     (quiver-eglot-disable)))
@@ -231,7 +239,8 @@ occurrence requests run independently and may finish in either order."
   "Enable semantic arrows in the current Eglot-managed buffer."
   (interactive)
   (unless (eglot-managed-p) (user-error "Start Eglot in this buffer first"))
-  (setq-local quiver-provider-function #'quiver-eglot-provider)
+  (setq-local quiver-provider-function #'quiver-eglot-provider
+              quiver-provider-context-function #'quiver-eglot--context)
   (add-hook 'eglot-managed-mode-hook #'quiver-eglot--disconnect nil t)
   (quiver-mode 1))
 
@@ -242,7 +251,9 @@ occurrence requests run independently and may finish in either order."
   (remove-hook 'eglot-managed-mode-hook #'quiver-eglot--disconnect t)
   (when (eq quiver-provider-function #'quiver-eglot-provider)
     (quiver-mode -1)
-    (kill-local-variable 'quiver-provider-function))
+    (kill-local-variable 'quiver-provider-function)
+    (when (eq quiver-provider-context-function #'quiver-eglot--context)
+      (kill-local-variable 'quiver-provider-context-function)))
   (setq quiver-eglot--last-status nil))
 
 ;;;###autoload

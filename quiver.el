@@ -59,6 +59,8 @@ The default was verified with the Milestone 0 macOS prototype."
 (defvar quiver--session nil)
 (defvar quiver--timer nil)
 (defvar quiver--refreshing nil)
+(defvar quiver--native-updates 0)
+(defvar quiver--native-skips 0)
 
 (defun quiver--load-native (frame)
   (unless (and (eq system-type 'darwin) (eq (window-system frame) 'ns))
@@ -213,6 +215,16 @@ This is a simple routing heuristic, not an obstacle-avoidance algorithm."
   (when (fboundp 'quiver-native-hide)
     (quiver-native-hide)))
 
+(defun quiver--paint (clip curves style flip-y)
+  "Paint CURVES and count whether the native layer changed.
+The native side checks actual backing scale and layer attachment, not just
+Lisp geometry.  Older loaded modules return t for every update."
+  (let ((status (quiver-native-update clip (vconcat curves) style flip-y)))
+    (if (eq status :unchanged)
+        (cl-incf quiver--native-skips)
+      (cl-incf quiver--native-updates))
+    status))
+
 (defun quiver--window-valid-p (session)
   (let ((window (quiver--session-window session))
         (buffer (quiver--session-buffer session)))
@@ -289,9 +301,9 @@ A delayed callback for EXPECTED must not touch a replacement session."
                   (setf (quiver--session-last-geometry session)
                         (list :clip clip :curves curves :source source))
                   (if curves
-                      (quiver-native-update clip (vconcat curves)
-                                            (quiver--style (window-frame window))
-                                            quiver-flip-y)
+                      (quiver--paint clip curves
+                                     (quiver--style (window-frame window))
+                                     quiver-flip-y)
                     (quiver--native-hide))
                   (setf (quiver--session-last-error session) nil))))
           (error

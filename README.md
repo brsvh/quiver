@@ -92,14 +92,32 @@ are headless. GUI geometry and mouse interaction remain manual tests.
 ## Configuration
 
 - `quiver-backend`: `auto` (native where available, otherwise highlights) or `highlight`.
-- `quiver-idle-delay`: 0.2 seconds by default.
+- `quiver-idle-delay`: 0.2 seconds by default for uncached bindings.
+- `quiver-cache-size`, `quiver-cache-ttl`: 32 positive results per buffer, expiring 15 seconds after the original response. Set either to zero to disable reuse across bindings.
 - `quiver-highlight-references`: whether to highlight endpoints alongside arrows; fallback always highlights.
 - `quiver-line-width`, `quiver-opacity`, `quiver-max-arrows`: appearance and visible arrow limit.
 - Faces: `quiver-definition`, `quiver-reference`, `quiver-stroke`.
 - `quiver-eglot-reference-fallback`: use references if document highlights are unsupported; disable if workspace queries are too expensive.
 - `quiver-eglot-request-timeout`: seconds per semantic request, default 3.
 
-Use `M-x quiver-refresh` to reapply settings and refresh semantic results. `M-x quiver-mode-diagnostics`, `M-x quiver-eglot-diagnostics`, and `M-x eglot-events-buffer` help diagnose rendering, normalization and server traffic.
+Previously inspected bindings appear immediately when revisited within the
+cache lifetime, including when the same buffer is shown in another split.
+Edits, narrowing, changes to the visited file or provider, and Eglot
+connection changes invalidate results. For cross-document changes Quiver
+uses a conservative generation: edits in any Quiver-managed visiting
+buffer or a save of any visited file invalidate cached results across the
+session. Unobserved changes (external disk changes, unsaved edits in
+unmanaged buffers, server-side changes) are not tracked; expiry bounds
+reuse, but an active binding is not periodically refreshed. Failed or
+partial requests and nil results are not cached.
+
+Use `M-x quiver-refresh` to discard the cache and reapply settings.
+`M-x quiver-performance-diagnostics` reports per-buffer cache hits, misses,
+provider requests and last accepted request latency in milliseconds, plus
+process-wide native update and no-op counts. Native rendering still
+computes geometry, but avoids rebuilding paths or touching layers when
+curves, style, attachment and backing scale are unchanged. Rebuild the
+native module and restart Emacs to get the native optimization. `M-x quiver-mode-diagnostics`, `M-x quiver-eglot-diagnostics`, and `M-x eglot-events-buffer` help diagnose rendering, normalization and server traffic.
 
 ## Manual renderer API
 
@@ -131,18 +149,18 @@ Use actual half-open buffer positions. Interactive commands `quiver-mark-source`
 (quiver-mode 1)
 ```
 
-A provider receives a `quiver-query` containing the buffer, selected window, point, modification tick and provider identity. It calls `deliver` once with a `quiver-result` or nil. All ranges are half-open integer Emacs buffer positions in the query buffer. A definition is optional; references without a local definition are highlighted. The queried point must be within a reported range. A synchronous provider returns nil after delivering; an asynchronous provider can return a zero-argument cancellation function and deliver later on the Emacs main thread. Results are rejected after edits, relevant context changes, cancellation or mode disable. Providers must not modify the buffer.
+A provider receives a `quiver-query` containing the buffer, selected window, point, modification tick and provider identity, plus cache-context metadata. It calls `deliver` once with a `quiver-result` or nil. All ranges are half-open integer Emacs buffer positions in the query buffer. A definition is optional; references without a local definition are highlighted. The queried point must be within a reported range. A synchronous provider returns nil after delivering; an asynchronous provider can return a zero-argument cancellation function and deliver later on the Emacs main thread. Results are rejected after edits, relevant context changes, cancellation or mode disable. Providers must not modify the buffer. Providers can set the buffer-local `quiver-provider-context-function` to return a cheap, stable, eq-comparable connection or revision token. Set `:uncacheable t` in a `quiver-result` for partial or transient results that should not be reused.
 
 The Eglot adapter uses standard asynchronous definition and document-highlight requests (or references as a fallback), synchronizes pending edits, and converts negotiated LSP position encodings. External and ambiguous definitions are highlights-only. It shares the existing Eglot session. Two private Eglot helpers are isolated in the adapter; future Eglot versions may require compatibility updates.
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 47 ERT tests; see the GitHub Actions checks for automated test and build status.
+This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 59 ERT tests; see the GitHub Actions checks for automated test and build status.
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and heuristic Bézier routing.
 - Initial native view selection uses temporary frame-title matching, then a weak view reference.
-- Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests.
+- Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
 - Stale replies are discarded, but server-side request cancellation is not implemented.
 - Linux and Windows have highlighting fallback only.
 
