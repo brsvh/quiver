@@ -1,10 +1,21 @@
 EMACS ?= emacs
-.PHONY: all test demo manual-demo highlight-demo eglot-demo clean
+.PHONY: all test byte-compile package-smoke native-smoke demo manual-demo highlight-demo eglot-demo clean
 all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
 test:
-	"$(EMACS)" -Q --batch -L . -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -f ert-run-tests-batch-and-exit
+	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-build-test.el -f ert-run-tests-batch-and-exit
+
+byte-compile:
+	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver.el quiver-mode.el quiver-build.el quiver-eglot.el quiver-mock.el
+
+# Exercise package.el's VC installation and generated autoloads in isolation.
+package-smoke:
+	"$(EMACS)" -Q --batch -l tests/quiver-package-smoke.el
+
+# Check the native ABI and registered functions without requiring a GUI.
+native-smoke: all
+	"$(EMACS)" -Q --batch -L . --eval '(progn (require (quote cl-lib)) (module-load (expand-file-name (concat "quiver-native" module-file-suffix))) (unless (and (featurep (quote quiver-native)) (cl-every (function fboundp) (quote (quiver-native-bind quiver-native-update quiver-native-hide quiver-native-clear quiver-native-inspect)))) (error "Native module registration failed")))'
 
 demo: all
 	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(quiver-semantic-demo)'

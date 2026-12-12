@@ -12,6 +12,44 @@ Native rendering is optional; the Lisp package and highlighting fallback do not 
 
 ## Installation
 
+### straight.el and use-package
+
+```elisp
+(use-package quiver
+  :straight (:host github :repo "vidjuheffex/quiver"
+             :files (:defaults "build.sh" ("native" "native/quiver.m")))
+  :commands (quiver-build-native quiver-eglot-enable)
+  :hook (eglot-managed-mode . quiver-eglot-setup))
+```
+
+The explicit files directive includes the build script and preserves the
+native source directory. Without it, straight may install only Lisp files.
+
+### Built-in package.el (Emacs 30+)
+
+```elisp
+(unless (package-installed-p 'quiver)
+  (package-vc-install "https://github.com/vidjuheffex/quiver"))
+
+(add-hook 'eglot-managed-mode-hook #'quiver-eglot-setup)
+```
+
+### Native renderer (optional)
+
+On macOS, install the Xcode command-line tools and run
+`M-x quiver-build-native`. This starts an asynchronous compilation buffer
+using the executable of your current Emacs. It never installs tools or
+downloads dependencies. If the matching header cannot be found, set
+`quiver-native-header-directory` to its directory and try again.
+
+After a successful first build, `M-x quiver-refresh` retries the renderer.
+If an older native module was already loaded, restart Emacs. Package upgrades
+or straight rebuilds may remove the compiled module; run the command again.
+On other platforms, the Lisp package and highlighting work without a build.
+No compiler is invoked automatically on installation, startup or Eglot activation.
+
+### Manual checkout
+
 ```sh
 git clone https://github.com/vidjuheffex/quiver.git
 cd quiver
@@ -35,6 +73,7 @@ For an already-managed buffer, run `M-x quiver-eglot-enable`. Move point to a de
 
 ```sh
 make test
+make byte-compile
 make demo
 make eglot-demo
 ```
@@ -42,6 +81,13 @@ make eglot-demo
 `make demo` opens a read-only Scheme fixture containing two separate bindings with the same name. Move point among the occurrences; only the corresponding binding is connected. `make manual-demo` opens the original editable renderer demonstration. `make highlight-demo` runs the semantic fixture without a native module, including on non-macOS builds.
 
 `make eglot-demo` opens an editable Python fixture. Run `M-x eglot` in that buffer with an installed Python language server. If necessary, install one using `uv tool install python-lsp-server` and ensure `pylsp` is on your PATH. The demo uses the server you have installed; Quiver does not install or start a separate client.
+
+The CI matrix runs byte compilation, ERT and an isolated package-vc
+installation on Emacs 30.1/30.2/31.1 on Linux and 30.2/31.1 on macOS.
+`make package-smoke` uses a Git checkout and may generate ignored package
+metadata in it. `make native-smoke` checks compilation and module registration
+on macOS, but does not exercise graphical interaction: the CI Emacs binaries
+are headless. GUI geometry and mouse interaction remain manual tests.
 
 ## Configuration
 
@@ -91,7 +137,7 @@ The Eglot adapter uses standard asynchronous definition and document-highlight r
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 34 ERT tests; a complete post-rename test run and native build have not yet been performed.
+This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 38 ERT tests; see the GitHub Actions checks for automated test and build status.
 
 - One active editor window across the session; no simultaneous or cross-file arrows.
 - Visible, single-row endpoints and heuristic Bézier routing.

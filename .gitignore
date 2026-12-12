@@ -4,3 +4,6 @@
 *.dylib
 __pycache__/
 .DS_Store
+quiver-autoloads.el
+quiver-pkg.el
+.quiver-build.*/
