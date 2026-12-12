@@ -168,3 +168,114 @@
                                     [0.0 0.0 0.0 1.0 1.0] nil))
       (should (= quiver--native-updates 2))
       (should (= quiver--native-skips 1)))))
+
+(defmacro quiver-test--adaptive (&rest body)
+  `(let ((quiver-routing 'adaptive)
+         (quiver-arrow-gap 3.0)
+         (quiver-line-width 1.8)
+         (quiver-lane-spacing 8.0))
+     ,@body))
+
+(ert-deftest quiver-adaptive-same-row-compact-curve ()
+  (quiver-test--adaptive
+   (let ((curve (car (quiver--route-curves
+                      '(40 40 70 56) '((80 40 110 56)) 400 300 20))))
+     (should (= (aref curve 0) 55.0))
+     (should (= (aref curve 1) 37.0))
+     (should (= (aref curve 6) 95.0))
+     (should (= (aref curve 7) 37.0))
+     (should (< 17.0 (aref curve 3) 37.0))
+     (should (= (aref curve 3) (aref curve 5))))))
+
+(ert-deftest quiver-adaptive-switches-side-near-edges ()
+  (quiver-test--adaptive
+   (let ((top (car (quiver--route-curves
+                    '(40 2 70 18) '((80 2 110 18)) 400 300 20)))
+         (right (car (quiver--route-curves
+                      '(330 40 370 56) '((360 80 399 96)) 400 300 20))))
+     (should (= (aref top 1) 21.0))
+     (should (> (aref top 5) (aref top 7)))
+     (should (= (aref right 0) 327.0))
+     (should (< (aref right 4) (aref right 6))))))
+
+(ert-deftest quiver-adaptive-fans-and-separates-side-lanes ()
+  (quiver-test--adaptive
+   (let* ((curves (quiver--route-curves
+                   '(100 40 150 56)
+                   '((100 80 120 96) (90 110 120 126) (80 140 110 156))
+                   400 300 20))
+          (a (nth 0 curves)) (b (nth 1 curves)) (c (nth 2 curves)))
+     (should (= 3 (length curves)))
+     (should (< (aref a 1) (aref b 1) (aref c 1)))
+     (should (> (aref a 2) (aref b 2) (aref c 2)))
+     (dolist (curve curves)
+       (should (= (aref curve 0) 97.0))
+       (should (< (aref curve 4) (aref curve 6)))))))
+
+(ert-deftest quiver-adaptive-nearest-budget-is-order-independent ()
+  (quiver-test--adaptive
+   (let* ((source '(100 40 150 56))
+          (near '(160 40 180 56))
+          (far '(200 200 240 216))
+          (a (quiver--route-curves source (list far near near) 400 300 1))
+          (b (quiver--route-curves source (list near far) 400 300 1)))
+     (should (= 1 (length a)))
+     (should (equal a b))
+     (should (equal a (quiver--route-curves source (list near) 400 300 1))))))
+
+(ert-deftest quiver-adaptive-compresses-lanes-in-a-narrow-corridor ()
+  (quiver-test--adaptive
+   (let* ((source '(12 20 40 36))
+          (targets '((12 60 30 76) (12 95 30 111) (12 130 30 146)))
+          (curves (quiver--route-curves source targets 100 200 20))
+          (a (nth 0 curves)) (b (nth 1 curves)) (c (nth 2 curves)))
+     (should (= 3 (length curves)))
+     (should (> (aref a 2) (aref b 2) (aref c 2) 0.0))
+     (should (< (- (aref a 2) (aref b 2)) quiver-lane-spacing))
+     (dolist (curve curves)
+       (dotimes (i 4)
+         (should (<= 0 (aref curve (* i 2)) 100))
+         (should (<= 0 (aref curve (1+ (* i 2))) 200)))))))
+
+(ert-deftest quiver-adaptive-omits-overlaps-and-impossible-routes ()
+  (quiver-test--adaptive
+   (should-not (quiver--route-curves '(2 10 10 26)
+                                    '((2 10 10 26) (3 12 9 24))
+                                    100 200 20))
+   (should-not (quiver--route-curves '(1 10 11 26) '((1 40 11 56))
+                                    12 100 20))
+   (should-not (quiver--route-curves '(10 10 20 26) '((30 10 40 26))
+                                    100 100 0))))
+
+(ert-deftest quiver-adaptive-respects-gap-and-lane-spacing ()
+  (quiver-test--adaptive
+   (let* ((quiver-arrow-gap 4.0)
+          (quiver-lane-spacing 2.0)
+          (curves (quiver--route-curves '(100 40 150 56)
+                                        '((90 80 120 96) (90 110 120 126))
+                                        400 300 20)))
+     (should (= 2 (length curves)))
+     (should (= 96.0 (aref (car curves) 0)))
+     (should (= 86.0 (aref (car curves) 6)))
+     (should (= 2.0 (- (aref (car curves) 2)
+                        (aref (cadr curves) 2)))))))
+
+(ert-deftest quiver-adaptive-uses-independent-lanes-for-each-side ()
+  (quiver-test--adaptive
+   (let* ((source '(100 40 150 56))
+          (left '(40 80 80 96))
+          (right '(180 80 220 96))
+          (both (quiver--route-curves source (list right left) 400 300 20)))
+     (should (= 2 (length both)))
+     (should (equal (car both)
+                    (car (quiver--route-curves source (list left) 400 300 20))))
+     (should (equal (cadr both)
+                    (car (quiver--route-curves source (list right) 400 300 20)))))))
+
+(ert-deftest quiver-classic-routing-preserves-original-geometry ()
+  (let* ((quiver-routing 'classic)
+         (source '(100 30 150 42))
+         (targets '((70 60 120 72) (170 60 220 72))))
+    (should (equal (quiver--route-curves source targets 400 300 20)
+                   (list (quiver--curve source (car targets) 400 300 0)
+                         (quiver--curve source (cadr targets) 400 300 1))))))

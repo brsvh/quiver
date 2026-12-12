@@ -1,5 +1,5 @@
 EMACS ?= emacs
-.PHONY: all test byte-compile package-smoke native-smoke demo manual-demo highlight-demo eglot-demo clean
+.PHONY: all test byte-compile package-smoke native-smoke demo manual-demo routing-demo highlight-demo eglot-demo clean
 all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
@@ -22,6 +22,9 @@ demo: all
 
 manual-demo: all
 	"$(EMACS)" -Q -L . -l quiver.el --eval '(quiver-demo)'
+
+routing-demo: all
+	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(quiver-routing-demo)'
 
 highlight-demo:
 	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(setq quiver-backend (quote highlight))' --eval '(quiver-semantic-demo)'
