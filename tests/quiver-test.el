@@ -227,14 +227,14 @@
   (quiver-test--adaptive
    (let* ((source '(12 20 40 36))
           (targets '((12 60 30 76) (12 95 30 111) (12 130 30 146)))
-          (curves (quiver--route-curves source targets 100 200 20))
+          (curves (quiver--route-curves source targets 46 200 20))
           (a (nth 0 curves)) (b (nth 1 curves)) (c (nth 2 curves)))
      (should (= 3 (length curves)))
      (should (> (aref a 2) (aref b 2) (aref c 2) 0.0))
      (should (< (- (aref a 2) (aref b 2)) quiver-lane-spacing))
      (dolist (curve curves)
        (dotimes (i 4)
-         (should (<= 0 (aref curve (* i 2)) 100))
+         (should (<= 0 (aref curve (* i 2)) 46))
          (should (<= 0 (aref curve (1+ (* i 2))) 200)))))))
 
 (ert-deftest quiver-adaptive-omits-overlaps-and-impossible-routes ()
