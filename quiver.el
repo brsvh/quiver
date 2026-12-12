@@ -687,6 +687,10 @@ Returns the session; `quiver-clear' releases it."
 (autoload 'quiver-mode "quiver-mode" nil t)
 (autoload 'quiver-semantic-demo "quiver-mock" nil t)
 (autoload 'quiver-routing-demo "quiver-mock" nil t)
+(autoload 'quiver-elisp-enable "quiver-elisp" nil t)
+(autoload 'quiver-elisp-disable "quiver-elisp" nil t)
+(autoload 'quiver-elisp-setup "quiver-elisp" nil nil)
+(autoload 'quiver-elisp-demo "quiver-elisp" nil t)
 
 (provide 'quiver)
 ;;; quiver.el ends here

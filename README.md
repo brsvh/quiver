@@ -6,7 +6,7 @@ Quiver draws DrRacket-style arrows between definitions and their references dire
 
 - GNU Emacs 30.1 or later (developed against Emacs 30.2 and its bundled Eglot).
 - For graphical arrows: the macOS NS port of Emacs, dynamic-module support, the Xcode command-line tools and a matching `emacs-module.h` header.
-- For automatic annotations: an Eglot-compatible language server, or a custom semantic provider.
+- For automatic annotations: an Eglot-compatible language server, a custom semantic provider, or Emacs 31's built-in `elisp-scope` for Emacs Lisp.
 
 Native rendering is optional; the Lisp package and highlighting fallback do not require an Apple SDK. Other graphical backends are not implemented yet.
 
@@ -19,7 +19,8 @@ Native rendering is optional; the Lisp package and highlighting fallback do not 
   :straight (:host github :repo "vidjuheffex/quiver"
              :files (:defaults "build.sh" ("native" "native/quiver.m")))
   :commands (quiver-build-native quiver-eglot-enable)
-  :hook (eglot-managed-mode . quiver-eglot-setup))
+  :hook ((eglot-managed-mode . quiver-eglot-setup)
+         (emacs-lisp-mode . quiver-elisp-setup)))
 ```
 
 The explicit files directive includes the build script and preserves the
@@ -32,6 +33,7 @@ native source directory. Without it, straight may install only Lisp files.
   (package-vc-install "https://github.com/vidjuheffex/quiver"))
 
 (add-hook 'eglot-managed-mode-hook #'quiver-eglot-setup)
+(add-hook 'emacs-lisp-mode-hook #'quiver-elisp-setup)
 ```
 
 ### Native renderer (optional)
@@ -178,6 +180,37 @@ computes geometry, but avoids rebuilding paths or touching layers when
 curves, style, attachment and backing scale are unchanged. Rebuild the
 native module and restart Emacs to get the native optimization. `M-x quiver-mode-diagnostics`, `M-x quiver-eglot-diagnostics`, and `M-x eglot-events-buffer` help diagnose rendering, normalization and server traffic.
 
+## Emacs Lisp without a language server
+
+On Emacs 31 and later, Quiver can use the built-in `elisp-scope` library
+to visualize written local bindings. Add the hook shown above, or run
+`M-x quiver-elisp-enable` in an Emacs Lisp buffer. `M-x quiver-elisp-disable`
+removes only this provider. On Emacs 30 the setup hook is a harmless no-op;
+all other Quiver features remain supported. No backport is included.
+
+The provider handles lexical procedure arguments, closures, let/let*,
+assignments and local function calls when the analyzer reports their binding
+IDs and written definition positions. Variable arrows require
+`lexical-binding` and exclude known special variables. It groups occurrences
+by analyzer identity within a single top-level form, never by spelling.
+Globals, generated or ambiguous binders, incomplete forms and unsupported
+macro syntax are omitted. The adapter does not expand the analyzer's macro
+trust policy; trusted code or macros approved by Emacs may be expanded under
+Emacs's normal rules. It does not evaluate the inspected source as a program.
+The analyzer's own limits still apply, including unknown function heads and
+local-function forms it does not fully resolve.
+
+The analysis runs synchronously after the usual Quiver debounce. For editor
+responsiveness, `quiver-elisp-max-form-size` (default 65536 characters) limits
+the size of the analyzed top-level form. Quiver's semantic cache and point/
+hover behavior work normally. Run `M-x quiver-refresh` after changing
+analyzer settings. Existing providers are not replaced by the setup hook;
+if you explicitly want Eglot instead, disable the Lisp provider first.
+
+Try `M-x quiver-elisp-demo` (or `make elisp-demo`) on Emacs 31 for an
+editable fixture using the real analyzer, not a mock. Put point on either
+`result` binding and observe the separate lexical groups.
+
 ## Manual renderer API
 
 The renderer works independently of Eglot and semantic providers:
@@ -214,7 +247,7 @@ The Eglot adapter uses standard asynchronous definition and document-highlight r
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 76 ERT tests; see the GitHub Actions checks for automated test and build status.
+This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 90 ERT tests (real Lisp scope tests are skipped without elisp-scope); see the GitHub Actions checks for automated test and build status.
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.

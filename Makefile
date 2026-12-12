@@ -1,13 +1,13 @@
 EMACS ?= emacs
-.PHONY: all test byte-compile package-smoke native-smoke demo manual-demo routing-demo highlight-demo eglot-demo clean
+.PHONY: all test byte-compile package-smoke native-smoke demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
 all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
 test:
-	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-build-test.el -f ert-run-tests-batch-and-exit
+	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
 
 byte-compile:
-	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver.el quiver-mode.el quiver-build.el quiver-eglot.el quiver-mock.el
+	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver.el quiver-mode.el quiver-build.el quiver-eglot.el quiver-mock.el quiver-elisp.el
 
 # Exercise package.el's VC installation and generated autoloads in isolation.
 package-smoke:
@@ -25,6 +25,9 @@ manual-demo: all
 
 routing-demo: all
 	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(quiver-routing-demo)'
+
+elisp-demo: all
+	"$(EMACS)" -Q -L . -l quiver-elisp.el --eval '(quiver-elisp-demo)'
 
 highlight-demo:
 	"$(EMACS)" -Q -L . -l quiver-mock.el --eval '(setq quiver-backend (quote highlight))' --eval '(quiver-semantic-demo)'
