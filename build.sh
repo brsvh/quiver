@@ -10,6 +10,7 @@ EMACS_INCLUDE=${EMACS_INCLUDE:-}
 arch=$("$EMACS" -Q --batch --eval '(princ system-configuration)')
 suffix=$("$EMACS" -Q --batch --eval '(princ (or module-file-suffix ""))')
 invocation=$("$EMACS" -Q --batch --eval '(princ invocation-directory)')
+major=$("$EMACS" -Q --batch --eval '(princ emacs-major-version)')
 if [[ -z "$suffix" ]]; then
     echo 'This Emacs was built without dynamic module support.' >&2
     exit 1
@@ -20,9 +21,9 @@ case "$arch" in
     *) echo "Unsupported Emacs architecture: $arch" >&2; exit 1 ;;
 esac
 if [[ -z "$EMACS_INCLUDE" ]]; then
-    candidates=("$invocation/../include" "$HOME/.nix-profile/include" "$invocation/../../include" "$invocation/../Resources/include" "$invocation/../Resources" /opt/homebrew/include /usr/local/include)
+    candidates=("$invocation/../include" "$invocation/../../include" "$invocation/../Resources/include" "$invocation/../Resources" "$HOME/.nix-profile/include" /opt/homebrew/include /usr/local/include)
     if command -v brew >/dev/null; then
-        for formula in emacs-plus@31 emacs-plus@30 emacs-plus emacs; do
+        for formula in "emacs-plus@$major" emacs-plus emacs; do
             if prefix=$(brew --prefix "$formula" 2>/dev/null); then
                 candidates+=("$prefix/include")
             fi
