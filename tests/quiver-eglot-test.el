@@ -146,7 +146,7 @@
      (lambda (responses) (push responses received)))
     (should (= 1 (length received)))
     (should (assq :definition (car received)))
-    (should-not (cdr (assq :definition (car received))))
+    (should (eq :quiver-request-failed (cdr (assq :definition (car received)))))
     (should (eq 'highlights (cdr (assq :highlight (car received)))))))
 
 (ert-deftest quiver-eglot-params-sync-at-snapshot-point ()
@@ -171,5 +171,29 @@
         (should-not (quiver-eglot--query-live-p query 'old-server))
         (insert "changed")
         (should-not (quiver-eglot--query-live-p query 'server))))))
+
+(ert-deftest quiver-eglot-partial-results-are-transient ()
+  (quiver-test--eglot-buffer
+   (let ((result
+          (quiver-eglot--normalize
+           (list (cons :textDocument/definition :quiver-request-failed)
+                 (cons :textDocument/documentHighlight
+                       (vector (quiver-test--highlight 0 3)
+                               (quiver-test--highlight 4 7))))
+           quiver-test--uri :textDocument/documentHighlight)))
+     (should (quiver-result-uncacheable result))
+     (should-not (quiver-result-definition result))
+     (should (equal '((1 . 4) (5 . 8)) (quiver-result-references result))))))
+
+(ert-deftest quiver-eglot-context-follows-current-connection ()
+  (with-temp-buffer
+    (let ((server 'first) (managed t))
+      (cl-letf (((symbol-function 'eglot-managed-p) (lambda () managed))
+                ((symbol-function 'eglot-current-server) (lambda () server)))
+        (should (eq 'first (quiver-eglot--context)))
+        (setq server 'second)
+        (should (eq 'second (quiver-eglot--context)))
+        (setq managed nil)
+        (should-not (quiver-eglot--context))))))
 
 (provide 'quiver-eglot-test)

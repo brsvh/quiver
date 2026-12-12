@@ -15,6 +15,10 @@ int plugin_is_GPL_compatible;
 /* Only touched on the AppKit main thread.  Never retain an Emacs view. */
 static __weak NSView *active_view;
 static CALayer *active_overlay;
+/* Cache only plain numeric inputs; never retain a native view or parent. */
+static ptrdiff_t last_n = -1;
+static double last_curves[100][8], last_style[5];
+static bool last_flip_y;
 
 static bool pending(emacs_env *env)
 {
@@ -83,6 +87,8 @@ static NSView *find_view(NSString *title)
 
 static void hide_overlay(void)
 {
+    last_n = -1;
+    if (!active_overlay) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [active_overlay removeFromSuperlayer];
@@ -167,16 +173,11 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
             hide_overlay();
             return env->intern(env, "t");
         }
-        CGMutablePathRef path = CGPathCreateMutable();
-        if (!path) return fail(env, "Quiver: could not allocate path");
+        double curves[100][8];
         for (ptrdiff_t i = 0; i < n; i++) {
-            double curve[8];
             emacs_value item = env->vec_get(env, args[1], i);
-            if (pending(env) || !read_vector(env, item, 8, curve)) {
-                CGPathRelease(path);
+            if (pending(env) || !read_vector(env, item, 8, curves[i]))
                 return fail(env, "Quiver: invalid cubic curve");
-            }
-            add_curve(path, curve, clip[3], flip_y);
         }
 
         CALayer *parent = view.layer;
@@ -187,6 +188,29 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
         CGRect rect = CGRectMake(CGRectGetMinX(bounds) + clip[0],
                                  CGRectGetMinY(bounds) + y, clip[2], clip[3]);
         CGFloat scale = view.window.backingScaleFactor;
+        CAShapeLayer *shape = nil;
+        if ([active_overlay.sublayers.firstObject isKindOfClass:CAShapeLayer.class])
+            shape = (CAShapeLayer *)active_overlay.sublayers.firstObject;
+
+        /* Geometry alone is insufficient: a replaced layer or a Retina
+         * scale change must repaint even when Lisp sends identical curves. */
+        size_t curve_bytes = (size_t)n * sizeof(curves[0]);
+        if (last_n == n && last_flip_y == flip_y &&
+            active_overlay && shape && shape.path &&
+            active_overlay.superlayer == parent &&
+            shape.superlayer == active_overlay &&
+            !active_overlay.hidden && !shape.hidden &&
+            CGRectEqualToRect(active_overlay.frame, rect) &&
+            CGRectEqualToRect(shape.frame, active_overlay.bounds) &&
+            active_overlay.contentsScale == scale && shape.contentsScale == scale &&
+            memcmp(last_curves, curves, curve_bytes) == 0 &&
+            memcmp(last_style, style, sizeof(style)) == 0)
+            return env->intern(env, ":unchanged");
+
+        CGMutablePathRef path = CGPathCreateMutable();
+        if (!path) return fail(env, "Quiver: could not allocate path");
+        for (ptrdiff_t i = 0; i < n; i++)
+            add_curve(path, curves[i], clip[3], flip_y);
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -197,12 +221,10 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
             active_overlay.geometryFlipped = NO;
             active_overlay.zPosition = 1000;
             [parent addSublayer:active_overlay];
+            shape = nil;
         }
         active_overlay.frame = rect;
         active_overlay.contentsScale = scale;
-        CAShapeLayer *shape = nil;
-        if ([active_overlay.sublayers.firstObject isKindOfClass:CAShapeLayer.class])
-            shape = (CAShapeLayer *)active_overlay.sublayers.firstObject;
         if (!shape) {
             shape = [CAShapeLayer layer];
             shape.geometryFlipped = NO;
@@ -219,6 +241,10 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
         shape.path = path;
         [CATransaction commit];
         CGPathRelease(path);
+        memcpy(last_curves, curves, curve_bytes);
+        memcpy(last_style, style, sizeof(style));
+        last_n = n;
+        last_flip_y = flip_y;
         return env->intern(env, "t");
     }
 }
@@ -281,7 +307,7 @@ int emacs_module_init(struct emacs_runtime *runtime)
          "Bind to the unique native EmacsView matching TITLE.");
     if (pending(env)) return 3;
     register_function(env, "quiver-native-update", 4, module_update,
-         "Draw CURVES in CLIP on bound view; STYLE is RGBA and width; FLIP-Y controls path orientation.");
+         "Draw CURVES in CLIP on bound view; STYLE is RGBA and width; FLIP-Y controls path orientation. Return :unchanged if the native layer needs no update.");
     if (pending(env)) return 3;
     register_function(env, "quiver-native-hide", 0, module_hide,
          "Hide the overlay without detaching from the bound view.");

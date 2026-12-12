@@ -21,6 +21,20 @@ When native rendering is unavailable, highlights are always displayed."
   :type 'boolean
   :group 'quiver)
 
+(defcustom quiver-cache-size 32
+  "Maximum number of successful binding results retained per buffer.
+Zero disables reuse of previous bindings.  The active result is still
+reused while point stays on one of its occurrences."
+  :type 'natnum
+  :group 'quiver)
+
+(defcustom quiver-cache-ttl 15.0
+  "Maximum age in seconds for reusing a previously inspected binding.
+Expiration is measured from the original response, not the last cache hit.
+Zero disables the cache.  Active annotations are not polled for expiry."
+  :type 'number
+  :group 'quiver)
+
 (defface quiver-definition
   '((t :inherit font-lock-function-name-face :weight bold :underline t))
   "Face for the definition of the active binding."
@@ -34,13 +48,14 @@ When native rendering is unavailable, highlights are always displayed."
 (cl-defstruct quiver-query
   "Immutable snapshot passed to a semantic provider.
 Positions are Emacs buffer positions, not LSP coordinates."
-  buffer window position tick provider)
+  buffer window position tick provider context-function context file bounds generation)
 
 (cl-defstruct quiver-result
   "Semantic result for the query buffer, using half-open integer ranges.
 DEFINITION may be nil; REFERENCES can still be highlighted.  A provider must
-not invent a local definition for an external or ambiguous binding."
-  definition references)
+not invent a local definition for an external or ambiguous binding.
+UNCACHEABLE requests transient display only (for example a partial response)."
+  definition references uncacheable)
 
 (defvar-local quiver-provider-function nil
   "Function of (QUERY DELIVER) supplying binding information.
@@ -51,30 +66,66 @@ The provider must not change the source buffer.  Results must refer to the
 snapshot's buffer and tick.  Any other file's locations must be omitted.
 A provider should deliver on the Emacs main thread.")
 
+(defvar-local quiver-provider-context-function nil
+  "Optional zero-argument function returning a stable, eq-comparable token.
+Called in the query buffer; must be cheap and must not change point or send
+requests.  A changed token invalidates active and cached results.  Providers
+can use it to identify a connection or a semantic revision.")
+
 (defvar-local quiver-mode nil)
 (cl-defstruct quiver--controller
-  query timer cancel completed result overlays renderer render-error)
+  query timer cancel completed result overlays renderer render-error started-at)
 
 ;; One active semantic query/overlay across windows, matching renderer limits.
 (defvar quiver--active nil)
 (defvar quiver--managed-buffers nil)
 (defvar quiver--observe-timer nil)
 
+;; A conservative generation protects against edits in other managed files
+;; and saves of any visited file, without performing project discovery on
+;; every keystroke.  Other changes outside Emacs are bounded by the cache TTL.
+(defvar quiver--workspace-generation 0)
+(cl-defstruct quiver--cache-entry result created-at)
+(defvar-local quiver--cache-query nil)
+(defvar-local quiver--cache nil)
+(defvar-local quiver--cache-hits 0)
+(defvar-local quiver--cache-misses 0)
+(defvar-local quiver--requests 0)
+(defvar-local quiver--last-request-ms nil)
+
 (defun quiver--snapshot ()
   (let ((window (selected-window)))
     (when (quiver--semantic-window-p window)
       (with-current-buffer (window-buffer window)
         (when (and quiver-mode (functionp quiver-provider-function))
-          (make-quiver-query
-           :buffer (current-buffer) :window window :position (window-point window)
-           :tick (buffer-chars-modified-tick) :provider quiver-provider-function))))))
+          (condition-case err
+              (make-quiver-query
+               :buffer (current-buffer) :window window :position (window-point window)
+               :tick (buffer-chars-modified-tick) :provider quiver-provider-function
+               :context-function quiver-provider-context-function
+               :context (when quiver-provider-context-function
+                          (funcall quiver-provider-context-function))
+               :file buffer-file-name :bounds (cons (point-min) (point-max))
+               :generation quiver--workspace-generation)
+            (error
+             (message "Quiver provider context: %s" (error-message-string err))
+             nil)))))))
 
-(defun quiver--same-context-p (a b)
+(defun quiver--same-document-p (a b)
+  "Whether A and B describe the same semantic document snapshot."
   (and a b
        (eq (quiver-query-buffer a) (quiver-query-buffer b))
-       (eq (quiver-query-window a) (quiver-query-window b))
-       (= (quiver-query-tick a) (quiver-query-tick b))
-       (eq (quiver-query-provider a) (quiver-query-provider b))))
+       (equal (quiver-query-tick a) (quiver-query-tick b))
+       (eq (quiver-query-provider a) (quiver-query-provider b))
+       (eq (quiver-query-context-function a) (quiver-query-context-function b))
+       (eq (quiver-query-context a) (quiver-query-context b))
+       (equal (quiver-query-file a) (quiver-query-file b))
+       (equal (quiver-query-bounds a) (quiver-query-bounds b))
+       (equal (quiver-query-generation a) (quiver-query-generation b))))
+
+(defun quiver--same-context-p (a b)
+  (and (quiver--same-document-p a b)
+       (eq (quiver-query-window a) (quiver-query-window b))))
 
 (defun quiver--contains-p (range position)
   (and range (<= (car range) position) (< position (cdr range))))
@@ -84,6 +135,65 @@ A provider should deliver on the Emacs main thread.")
        (or (quiver--contains-p (quiver-result-definition result) position)
            (cl-some (lambda (range) (quiver--contains-p range position))
                     (quiver-result-references result)))))
+
+(defun quiver--cache-clear ()
+  "Discard reusable semantic results in the current buffer."
+  (setq quiver--cache nil quiver--cache-query nil))
+
+(defun quiver--cache-prepare (query)
+  "Invalidate incompatible or expired entries and enforce the configured bound.
+Called with QUERY's buffer current.  Cache keys never retain windows."
+  (if (or (<= quiver-cache-size 0) (<= quiver-cache-ttl 0))
+      (quiver--cache-clear)
+    (unless (quiver--same-document-p query quiver--cache-query)
+      (quiver--cache-clear)
+      (setq quiver--cache-query (copy-quiver-query query))
+      (setf (quiver-query-window quiver--cache-query) nil
+            (quiver-query-position quiver--cache-query) nil))
+    (let* ((now (float-time))
+           (valid
+            (cl-remove-if-not
+             (lambda (entry)
+               (let ((age (- now (quiver--cache-entry-created-at entry))))
+                 (and (>= age 0) (< age quiver-cache-ttl))))
+             quiver--cache)))
+      (setq quiver--cache
+            (cl-subseq valid 0 (min (length valid) quiver-cache-size))))))
+
+(defun quiver--cache-lookup (query)
+  "Return a fresh cached binding containing QUERY's point, if any."
+  (with-current-buffer (quiver-query-buffer query)
+    (quiver--cache-prepare query)
+    (let ((entry
+           (cl-find-if
+            (lambda (item)
+              (quiver--result-contains-p (quiver--cache-entry-result item)
+                                         (quiver-query-position query)))
+            quiver--cache)))
+      (if entry
+          (progn
+            (cl-incf quiver--cache-hits)
+            ;; LRU ordering changes, but the original expiration does not.
+            (setq quiver--cache (cons entry (delq entry quiver--cache)))
+            (quiver--cache-entry-result entry))
+        (cl-incf quiver--cache-misses)
+        nil))))
+
+(defun quiver--cache-store (query result)
+  "Retain a successful normalized RESULT for QUERY's document."
+  (when (and (> quiver-cache-size 0) (> quiver-cache-ttl 0)
+             (not (quiver-result-uncacheable result)))
+    (with-current-buffer (quiver-query-buffer query)
+      (quiver--cache-prepare query)
+      (setq quiver--cache
+            (cons (make-quiver--cache-entry :result result :created-at (float-time))
+                  (cl-remove-if
+                   (lambda (entry)
+                     (equal result (quiver--cache-entry-result entry)))
+                   quiver--cache)))
+      (setq quiver--cache
+            (cl-subseq quiver--cache 0
+                       (min (length quiver--cache) quiver-cache-size))))))
 
 (defun quiver--valid-result (result query)
   "Validate and normalize RESULT without inferring any bindings."
@@ -99,7 +209,8 @@ A provider should deliver on the Emacs main thread.")
                                     when (and (valid range) (not (equal range definition)))
                                     collect (cons (car range) (cdr range))))
                (normalized (make-quiver-result
-                            :definition definition :references (delete-dups references))))
+                            :definition definition :references (delete-dups references)
+                            :uncacheable (quiver-result-uncacheable result))))
           ;; Reject unrelated provider results rather than drawing arbitrary arrows.
           (when (quiver--result-contains-p normalized (quiver-query-position query))
             normalized))))))
@@ -155,24 +266,32 @@ A provider should deliver on the Emacs main thread.")
       (dolist (range references)
         (quiver--add-highlight state range 'quiver-reference)))))
 
-(defun quiver--deliver (state raw-result)
+(defun quiver--deliver (state raw-result &optional cached)
   (when (and (quiver--current-p state)
              (not (quiver--controller-completed state)))
     (setf (quiver--controller-completed state) t
           (quiver--controller-cancel state) nil)
-    (condition-case err
-        (when-let ((result (quiver--valid-result raw-result
-                                                       (quiver--controller-query state))))
-          (setf (quiver--controller-result state) result)
-          (quiver--annotate state result))
-      (error (quiver--dispose)
-             (message "Quiver provider result: %s" (error-message-string err))))))
+    (let ((query (quiver--controller-query state)))
+      (when-let ((started (quiver--controller-started-at state)))
+        (with-current-buffer (quiver-query-buffer query)
+          (setq quiver--last-request-ms (* 1000.0 (- (float-time) started)))))
+      (condition-case err
+          (when-let ((result (quiver--valid-result raw-result query)))
+            (setf (quiver--controller-result state) result)
+            (unless cached (quiver--cache-store query result))
+            (quiver--annotate state result))
+        (error (quiver--dispose)
+               (message "Quiver provider result: %s" (error-message-string err)))))))
 
 (defun quiver--request (state)
   (setf (quiver--controller-timer state) nil)
-  (when (quiver--current-p state)
+  (when (and (not (quiver--controller-completed state))
+             (quiver--current-p state))
     (let* ((query (quiver--controller-query state))
            (provider (quiver-query-provider query)))
+      (setf (quiver--controller-started-at state) (float-time))
+      (with-current-buffer (quiver-query-buffer query)
+        (cl-incf quiver--requests))
       (condition-case err
           (let ((cancel (with-current-buffer (quiver-query-buffer query)
                           (funcall provider query (lambda (result) (quiver--deliver state result))))))
@@ -197,9 +316,11 @@ A provider should deliver on the Emacs main thread.")
       (when query
         (let ((next (make-quiver--controller :query query)))
           (setq quiver--active next)
-          (setf (quiver--controller-timer next)
-                (run-with-idle-timer (max 0 quiver-idle-delay) nil
-                                     #'quiver--request next)))))))
+          (if-let ((cached (quiver--cache-lookup query)))
+              (quiver--deliver next cached t)
+            (setf (quiver--controller-timer next)
+                  (run-with-idle-timer (max 0 quiver-idle-delay) nil
+                                       #'quiver--request next))))))))
 
 (defun quiver--schedule-observe (&rest _)
   "Observe window changes outside redisplay hooks."
@@ -223,7 +344,16 @@ The delete hook runs before the frame is gone, so observe again later."
         (quiver--dispose))))
   (quiver--schedule-observe))
 
+(defun quiver--file-saved ()
+  "Invalidate cross-document semantics after saving a visited file."
+  (when (and quiver--managed-buffers buffer-file-name)
+    (cl-incf quiver--workspace-generation)
+    (quiver--schedule-observe)))
+
 (defun quiver--edited (&rest _)
+  (quiver--cache-clear)
+  (when buffer-file-name
+    (cl-incf quiver--workspace-generation))
   (when (and quiver--active
              (eq (current-buffer) (quiver-query-buffer
                                   (quiver--controller-query quiver--active))))
@@ -231,6 +361,7 @@ The delete hook runs before the frame is gone, so observe again later."
   (quiver--schedule-observe))
 
 (defun quiver--unregister ()
+  (quiver--cache-clear)
   (remove-hook 'after-change-functions #'quiver--edited t)
   (remove-hook 'kill-buffer-hook #'quiver--unregister t)
   (remove-hook 'change-major-mode-hook #'quiver--unregister t)
@@ -241,6 +372,7 @@ The delete hook runs before the frame is gone, so observe again later."
     (quiver--dispose))
   (unless quiver--managed-buffers
     (remove-hook 'post-command-hook #'quiver--observe)
+    (remove-hook 'after-save-hook #'quiver--file-saved)
     (remove-hook 'window-state-change-functions #'quiver--schedule-observe)
     (remove-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
     (remove-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
@@ -263,6 +395,7 @@ The delete hook runs before the frame is gone, so observe again later."
         (add-hook 'kill-buffer-hook #'quiver--unregister nil t)
         (add-hook 'change-major-mode-hook #'quiver--unregister nil t)
         (add-hook 'post-command-hook #'quiver--observe)
+        (add-hook 'after-save-hook #'quiver--file-saved)
         (add-hook 'window-state-change-functions #'quiver--schedule-observe)
         (add-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
         (add-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
@@ -275,8 +408,25 @@ The delete hook runs before the frame is gone, so observe again later."
 (defun quiver-refresh ()
   "Discard cached semantics and request a fresh result."
   (interactive)
+  (quiver--cache-clear)
+  (when-let ((query (quiver--snapshot)))
+    (with-current-buffer (quiver-query-buffer query)
+      (quiver--cache-clear)))
   (quiver--dispose)
   (quiver--observe))
+
+;;;###autoload
+(defun quiver-performance-diagnostics ()
+  "Report buffer-local semantic counters and process-wide native redraw counts."
+  (interactive)
+  (let ((stats
+         (list :cache-entries (length quiver--cache)
+               :cache-hits quiver--cache-hits :cache-misses quiver--cache-misses
+               :requests quiver--requests :last-request-ms quiver--last-request-ms
+               :native-updates quiver--native-updates
+               :native-skips quiver--native-skips)))
+    (message "Quiver performance: %S" stats)
+    stats))
 
 (defun quiver-mode-diagnostics ()
   "Report the selected binding and automatic backend status."
