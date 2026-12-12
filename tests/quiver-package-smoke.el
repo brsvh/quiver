@@ -1,0 +1,51 @@
+;;; quiver-package-smoke.el --- Isolated package-vc installation smoke test -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
+(require 'package-vc)
+
+(let* ((checkout (file-name-directory
+                  (directory-file-name
+                   (file-name-directory load-file-name))))
+       (home (make-temp-file "quiver-package-smoke-" t))
+       (user-emacs-directory (file-name-as-directory home))
+       (package-user-dir (expand-file-name "elpa" home))
+       (package-archives nil)
+       (package-native-compile nil)
+       (package-vc-allow-build-commands nil)
+       (package-selected-packages nil)
+       (package-alist nil)
+       (package-activated-list nil))
+  (unwind-protect
+      (progn
+        (make-directory package-user-dir t)
+        (package-vc-install-from-checkout checkout "quiver")
+        ;; Installing can itself load Lisp during byte compilation.  Check
+        ;; activation in a fresh process, without the source tree on load-path.
+        (with-temp-buffer
+          (let* ((form
+                  `(progn
+                     (require 'package)
+                     (setq user-emacs-directory ,user-emacs-directory
+                           package-user-dir ,package-user-dir
+                           package-archives nil
+                           package-native-compile nil)
+                     (package-initialize)
+                     (dolist (command '(quiver-mode quiver-eglot-setup
+                                       quiver-build-native))
+                       (unless (autoloadp (symbol-function command))
+                         (error "Missing autoload: %S" command)))
+                     (require 'quiver-build)
+                     (quiver-build--script quiver--directory)
+                     (require 'quiver-eglot)
+                     (unless (and (featurep 'quiver-mode)
+                                  (not (featurep 'quiver-native)))
+                       (error "Optional native renderer loaded unexpectedly"))
+                     (message "Quiver package-vc smoke test passed")))
+                 (status
+                  (call-process
+                   (expand-file-name invocation-name invocation-directory)
+                   nil t t "-Q" "--batch" "--eval" (prin1-to-string form))))
+            (princ (buffer-string))
+            (unless (equal status 0)
+              (error "Fresh package activation failed: %S" status)))))
+    ;; Delete the temporary package directory, not the symlinked checkout.
+    (delete-directory home t)))

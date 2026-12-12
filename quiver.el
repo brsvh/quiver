@@ -458,6 +458,7 @@ Returns the session; `quiver-clear' releases it."
         (when (frame-live-p frame) (delete-frame frame))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
+(autoload 'quiver-build-native "quiver-build" nil t)
 (autoload 'quiver-mode "quiver-mode" nil t)
 (autoload 'quiver-semantic-demo "quiver-mock" nil t)
 
