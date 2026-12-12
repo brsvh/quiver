@@ -25,8 +25,8 @@
 ;;; Commentary:
 ;; Quiver draws transient arrows from definitions to their references
 ;; using semantic information from Eglot, lsp-mode or Emacs's built-in
-;; Lisp scope analyzer.  Native graphical arrows use the macOS NS port;
-;; other builds use a highlighting-only fallback.
+;; Lisp scope analyzer.  Native graphical arrows use macOS NS or Linux
+;; X11; other builds use a highlighting-only fallback.
 ;;
 ;; Enable the corresponding provider in its mode hook, or invoke one of
 ;; the provider enable commands in an existing source buffer.  The native
@@ -38,6 +38,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'thingatpt)
+(require 'quiver-renderer)
 
 (defgroup quiver nil
   "Graphical arrows over ordinary Emacs buffers."
@@ -86,12 +87,6 @@ Lanes compress when the window has insufficient room."
 (defconst quiver--directory
   (file-name-directory (or load-file-name buffer-file-name default-directory)))
 
-(declare-function quiver-native-bind "quiver-native" (title))
-(declare-function quiver-native-update "quiver-native" (clip curves style flip-y))
-(declare-function quiver-native-hide "quiver-native" ())
-(declare-function quiver-native-clear "quiver-native" ())
-(declare-function quiver-native-inspect "quiver-native" ())
-
 ;; Range markers are owned by the session.  START advances on an insertion
 ;; exactly at its position, END does not.  Insertions outside a range therefore
 ;; do not accidentally become part of that range.
@@ -99,7 +94,7 @@ Lanes compress when the window has insufficient room."
   start end)
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
-  window buffer source targets selected-only calibration last-geometry last-error)
+  window buffer source targets renderer selected-only calibration last-geometry last-error)
 
 ;; Milestone 1 deliberately has one active overlay at a time.  The session owns
 ;; a window (not merely a buffer), so split windows have unambiguous geometry.
@@ -108,37 +103,6 @@ Lanes compress when the window has insufficient room."
 (defvar quiver--refreshing nil)
 (defvar quiver--native-updates 0)
 (defvar quiver--native-skips 0)
-
-(defun quiver--load-native (frame)
-  "Load the optional native module for FRAME, or signal a useful error."
-  (unless (and (eq system-type 'darwin) (eq (window-system frame) 'ns))
-    (user-error "This renderer currently requires graphical macOS NS Emacs"))
-  (unless (featurep 'quiver-native)
-    (unless (and (fboundp 'module-load) module-file-suffix)
-      (user-error "This Emacs lacks dynamic module support"))
-    (let ((file (expand-file-name (concat "quiver-native" module-file-suffix)
-                                  quiver--directory)))
-      (unless (file-exists-p file)
-        (user-error "Native module not built: run M-x quiver-build-native (in %s)" quiver--directory))
-      (module-load file)))
-  (unless (and (fboundp 'quiver-native-bind)
-               (fboundp 'quiver-native-update)
-               (fboundp 'quiver-native-hide))
-    (user-error "Old native module loaded: rebuild and restart Emacs")))
-
-(defun quiver--bind-frame (frame)
-  "Bind the native renderer to FRAME without guessing its Cocoa identity.
-Use a unique temporary title for the initial synchronous lookup, then restore
-its original title.  The module keeps only a weak reference to the native view."
-  (let ((old-title (frame-parameter frame 'title))
-        (token (format "quiver-%d-%d-%d" (emacs-pid)
-                       (random 1000000000) (random 1000000000))))
-    (unwind-protect
-        (progn
-          (set-frame-parameter frame 'title token)
-          (quiver-native-bind token))
-      (when (frame-live-p frame)
-        (set-frame-parameter frame 'title old-title)))))
 
 (defun quiver--float-vector (&rest values)
   "Convert VALUES to a vector of floating-point numbers."
@@ -432,17 +396,20 @@ by buffer position, then require a real glyph rectangle."
                    (list (quiver--clamp quiver-opacity 0.0 1.0)
                          (quiver--clamp quiver-line-width 0.1 20.0))))))
 
-(defun quiver--native-hide ()
-  "Hide the overlay if the native module is loaded."
-  (when (fboundp 'quiver-native-hide)
-    (quiver-native-hide)))
+(defun quiver--hide-surface ()
+  "Hide the current session's renderer without releasing its binding."
+  (when-let* ((renderer (and quiver--session
+                             (quiver--session-renderer quiver--session))))
+    (funcall (quiver--renderer-hide renderer))))
 
 (defun quiver--paint (clip curves style flip-y)
   "Paint CURVES within CLIP using STYLE and coordinate flag FLIP-Y.
 Count whether the native layer changed.  The native side checks actual
 backing scale and layer attachment, not just Lisp geometry.  Older loaded
 modules return t for every update."
-  (let ((status (quiver-native-update clip (vconcat curves) style flip-y)))
+  (let* ((renderer (quiver--session-renderer quiver--session))
+         (status (funcall (quiver--renderer-update renderer)
+                          clip (vconcat curves) style flip-y)))
     (if (eq status :unchanged)
         (cl-incf quiver--native-skips)
       (cl-incf quiver--native-updates))
@@ -485,7 +452,7 @@ selected.  Automatic sessions must still own the current semantic window."
           (and (quiver--session-selected-only session)
                (not (quiver--semantic-window-p
                      (quiver--session-window session)))))
-      (quiver--native-hide)
+      (quiver--hide-surface)
       (setf (quiver--session-last-geometry session) nil)
       nil)
      (t t))))
@@ -526,12 +493,12 @@ A delayed callback for EXPECTED must not touch a replacement session."
                       (quiver--paint clip curves
                                      (quiver--style (window-frame window))
                                      quiver-flip-y)
-                    (quiver--native-hide))
+                    (quiver--hide-surface))
                   (setf (quiver--session-last-error session) nil))))
           (error
            ;; A failure in a retired session must not hide the new overlay.
            (when (eq session quiver--session)
-             (ignore-errors (quiver--native-hide))
+             (ignore-errors (quiver--hide-surface))
              (setf (quiver--session-last-geometry session) nil)
              (unless (equal err (quiver--session-last-error session))
                (message "Quiver: %s" (error-message-string err)))
@@ -588,9 +555,12 @@ A delayed callback for EXPECTED must not touch a replacement session."
             (remove-hook 'kill-buffer-hook #'quiver-clear t)
             (remove-hook 'change-major-mode-hook #'quiver-clear t))))
       (quiver--free-range (quiver--session-source session))
-      (mapc #'quiver--free-range (quiver--session-targets session)))
-    (when (fboundp 'quiver-native-clear)
-      (quiver-native-clear))))
+      (mapc #'quiver--free-range (quiver--session-targets session))
+      (when-let* ((renderer (quiver--session-renderer session)))
+        (condition-case err
+            (funcall (quiver--renderer-clear renderer))
+          (error (message "Quiver renderer cleanup: %s"
+                          (error-message-string err))))))))
 
 ;;;###autoload
 (defun quiver-draw (window source targets)
@@ -604,8 +574,9 @@ Returns the session; `quiver-clear' releases it."
     (user-error "Choose a live ordinary window"))
   (let ((buffer (window-buffer window))
         (frame (window-frame window))
-        (source-range nil) (target-ranges nil) (ok nil))
-    (quiver--load-native frame)
+        (source-range nil) (target-ranges nil) (ok nil)
+        (renderer nil))
+    (setq renderer (quiver--prepare-renderer frame quiver--directory))
     ;; Validate and copy new ranges before discarding the previous session.
     (unwind-protect
         (progn
@@ -613,11 +584,14 @@ Returns the session; `quiver-clear' releases it."
           (dolist (range targets)
             (push (quiver--make-range range buffer) target-ranges))
           (quiver-clear)
-          (quiver--bind-frame frame)
           (setq quiver--session
                 (quiver--session-create :window window :buffer buffer
-                                                :source source-range
-                                                :targets (nreverse target-ranges)))
+                                        :source source-range
+                                        :targets (nreverse target-ranges)
+                                        :renderer renderer))
+          ;; Own the new renderer before binding, so a partially failed
+          ;; attachment is also cleared by the unwind-protect below.
+          (funcall (quiver--renderer-bind renderer) frame)
           (quiver--install-hooks buffer)
           (quiver--queue)
           (setq ok t)
@@ -665,9 +639,13 @@ Returns the session; `quiver-clear' releases it."
   (interactive)
   (let ((session quiver--session))
     (unless session (user-error "No active arrow session"))
-    (let ((info (format "Emacs %s | %s | %s\nFlip Y: %s\nNative: %s\nGeometry: %S\nLast error: %S"
-                        emacs-version system-configuration window-system quiver-flip-y
-                        (condition-case err (quiver-native-inspect)
+    (let ((info (format "Emacs %s | %s | %s\nRenderer: %s\nFlip Y: %s\nNative: %s\nGeometry: %S\nLast error: %S"
+                        emacs-version system-configuration window-system
+                        (quiver--renderer-name (quiver--session-renderer session))
+                        quiver-flip-y
+                        (condition-case err
+                            (funcall (quiver--renderer-inspect
+                                      (quiver--session-renderer session)))
                           (error (error-message-string err)))
                         (quiver--session-last-geometry session)
                         (quiver--session-last-error session))))

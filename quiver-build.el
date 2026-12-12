@@ -41,7 +41,10 @@ When nil, the build script also respects the EMACS_INCLUDE environment variable.
 (defun quiver-build--script (directory)
   "Return the build script in DIRECTORY, checking the packaged source."
   (let ((script (expand-file-name "build.sh" directory))
-        (source (expand-file-name "native/quiver.m" directory)))
+        (source (expand-file-name
+                 (if (eq system-type 'gnu/linux) "native/quiver-x11.c"
+                   "native/quiver.m")
+                 directory)))
     (unless (and (file-readable-p script) (file-readable-p source))
       (user-error "Quiver build sources missing in %s; check your package recipe"
                   directory))
@@ -53,13 +56,13 @@ When nil, the build script also respects the EMACS_INCLUDE environment variable.
 
 ;;;###autoload
 (defun quiver-build-native ()
-  "Build the optional macOS native renderer in a compilation buffer.
+  "Build the optional platform-native renderer in a compilation buffer.
 Use the running Emacs executable to select the module architecture and ABI.
 Run asynchronously, and never load the resulting binary automatically.
 Restart Emacs after a successful build if a previous module was loaded."
   (interactive)
-  (unless (eq system-type 'darwin)
-    (user-error "Quiver native arrows currently require macOS"))
+  (unless (memq system-type '(darwin gnu/linux))
+    (user-error "Quiver native arrows currently require macOS NS or Linux X11"))
   (unless (and (fboundp 'module-load) (bound-and-true-p module-file-suffix))
     (user-error "This Emacs lacks dynamic module support"))
   (let* ((default-directory quiver--directory)

@@ -33,7 +33,7 @@
   "Open a disposable Scheme frame and draw two manually supplied arrows."
   (interactive)
   (require 'scheme)
-  (quiver--load-native (selected-frame))
+  (quiver--prepare-renderer (selected-frame) quiver--directory)
   (let ((buffer (generate-new-buffer "*quiver-demo*"))
         (frame nil) (ranges nil) (ok nil))
     (unwind-protect

@@ -39,7 +39,10 @@
                      (not (file-exists-p (expand-file-name "examples" quiver--directory)))
                      (not (locate-library "quiver-mock"))
                      (not (locate-library "quiver-demos"))
+                     (file-exists-p (expand-file-name "native/quiver.m" quiver--directory))
+                     (file-exists-p (expand-file-name "native/quiver-x11.c" quiver--directory))
                      (not (featurep 'quiver-native))
+                     (not (featurep 'quiver-x11-native))
                      (not (featurep 'lsp-mode)))
               (error "Invalid package contents, version or dependencies"))
             (dolist (command '(quiver-demo quiver-demo-refresh quiver-demo-flip-y

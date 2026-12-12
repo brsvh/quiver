@@ -100,7 +100,7 @@
                        (unless (equal token seen-title)
                          (error "Unexpected frame title"))
                        (error "Failed"))))
-            (should-error (quiver--bind-frame frame))
+            (should-error (quiver--ns-bind frame))
             (should (string-prefix-p "quiver-" seen-title))
             (should (equal (frame-parameter frame 'title) "Original"))))
       (set-frame-parameter frame 'title original))))
@@ -150,7 +150,7 @@
         (set-window-buffer first buffer)
         (set-window-buffer second buffer)
         (select-window second)
-        (cl-letf (((symbol-function 'quiver--native-hide)
+        (cl-letf (((symbol-function 'quiver--hide-surface)
                    (lambda () (cl-incf hidden))))
           (should (quiver--session-ready-p quiver--session))
           (setf (quiver--session-selected-only quiver--session) t)
@@ -161,6 +161,7 @@
 (ert-deftest quiver-paint-counts-native-updates-and-skips ()
   (let ((quiver--native-updates 0)
         (quiver--native-skips 0)
+        (quiver--session (quiver--session-create :renderer quiver--ns-renderer))
         (outcomes '(t :unchanged t)))
     (cl-letf (((symbol-function 'quiver-native-update)
                (lambda (&rest _) (pop outcomes))))
@@ -279,3 +280,82 @@
     (should (equal (quiver--route-curves source targets 400 300 20)
                    (list (quiver--curve source (car targets) 400 300 0)
                          (quiver--curve source (cadr targets) 400 300 1))))))
+
+(ert-deftest quiver-renderer-selects-only-registered-window-systems ()
+  (should (eq quiver--ns-renderer (quiver--renderer-for-system 'ns)))
+  (should (eq quiver--x11-renderer (quiver--renderer-for-system 'x)))
+  (should-not (quiver--renderer-for-system 'pgtk))
+  (should-not (quiver--renderer-for-system 'w32))
+  (should-not (quiver--renderer-for-system nil)))
+
+(ert-deftest quiver-renderer-dispatches-and-clears-its-own-backend ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "abc def")
+      (let* ((window (selected-window))
+             (events nil)
+             (backend (quiver--renderer-create
+                       :name 'fake
+                       :load (lambda (&rest _) (push 'load events))
+                       :bind (lambda (_) (push 'bind events))
+                       :update (lambda (&rest _) (push 'update events) :unchanged)
+                       :hide (lambda () (push 'hide events))
+                       :clear (lambda () (push 'clear events))))
+             (quiver--renderers (list (cons (window-system) backend)))
+             (quiver--session nil)
+             (quiver--timer nil))
+        (set-window-buffer window (current-buffer))
+        (unwind-protect
+            (progn
+              (quiver-draw window '(1 . 4) '((5 . 8)))
+              (should (eq backend (quiver--session-renderer quiver--session)))
+              ;; The session continues to own its original backend even
+              ;; if the registry changes after binding.
+              (setq quiver--renderers nil)
+              (quiver--paint [0.0 0.0 10.0 10.0] '([0.0])
+                             [0.0 0.0 0.0 1.0 1.0] nil)
+              (quiver--hide-surface)
+              (quiver-clear)
+              (quiver-clear)
+              (should (equal (reverse events) '(load bind update hide clear))))
+          (quiver-clear))))))
+
+(ert-deftest quiver-renderer-cleans-up-partial-bind-failure ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "abc def")
+      (let* ((window (selected-window))
+             (cleared 0)
+             (backend (quiver--renderer-create
+                       :name 'fake :load #'ignore
+                       :bind (lambda (_) (error "Partial bind"))
+                       :clear (lambda () (cl-incf cleared))))
+             (quiver--renderers (list (cons (window-system) backend)))
+             (quiver--session nil)
+             (quiver--timer nil))
+        (set-window-buffer window (current-buffer))
+        (unwind-protect
+            (progn
+              (should-error (quiver-draw window '(1 . 4) '((5 . 8))))
+              (should (= cleared 1))
+              (should-not quiver--session)
+              (should-not quiver--timer))
+          (quiver-clear))))))
+
+(ert-deftest quiver-renderer-unsupported-frame-does-not-retire-live-session ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "abc def")
+      (let* ((window (selected-window))
+             (backend (quiver--renderer-create :name 'fake :clear #'ignore))
+             (old (quiver--session-create :window window :buffer (current-buffer)
+                                          :renderer backend))
+             (quiver--renderers nil)
+             (quiver--session old)
+             (quiver--timer nil))
+        (set-window-buffer window (current-buffer))
+        (unwind-protect
+            (progn
+              (should-error (quiver-draw window '(1 . 4) '((5 . 8))) :type 'user-error)
+              (should (eq old quiver--session)))
+          (quiver-clear))))))

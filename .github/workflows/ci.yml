@@ -99,3 +99,39 @@ jobs:
       - name: Check package and docstrings
         if: success() || failure()
         run: make package-lint
+
+  x11:
+    name: Linux X11 GUI lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build graphical Linux test image
+        run: docker build -f dev/x11/Dockerfile -t quiver-x11-ci .
+      - name: Run ERT in the Linux image
+        run: docker run --rm -v "$PWD:/checkout:ro" quiver-x11-ci make test
+      - name: Exercise real X11 glyph geometry and renderer dispatch
+        run: docker run --init --rm -v "$PWD:/checkout:ro" quiver-x11-ci bash dev/x11/run-gui.sh make x11-smoke
+
+
+      - name: Test native X11 renderer without compositor
+        run: |
+          mkdir -p "$RUNNER_TEMP/quiver-x11/uncomposited" "$RUNNER_TEMP/quiver-x11/composited"
+          chmod 777 "$RUNNER_TEMP/quiver-x11/"*
+          docker run --init --rm -e QUIVER_PROBE_OUTPUT=/output \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/uncomposited:/output" \
+            quiver-x11-ci bash dev/x11/run-gui.sh make x11-native-smoke
+      - name: Test native X11 renderer with compositor
+        run: |
+          docker run --init --rm -e QUIVER_COMPOSITOR=1 -e QUIVER_PROBE_OUTPUT=/output \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/composited:/output" \
+            quiver-x11-ci bash dev/x11/run-gui.sh make x11-native-smoke
+      - name: Save native X11 evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: x11-native-evidence
+          path: ${{ runner.temp }}/quiver-x11/
+          if-no-files-found: ignore

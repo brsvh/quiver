@@ -1,0 +1,17 @@
+services:
+  x11:
+    image: quiver-x11:${QUIVER_EMACS_VERSION:-30.1}
+    build:
+      context: ../..
+      dockerfile: dev/x11/Dockerfile
+      args:
+        EMACS_VERSION: ${QUIVER_EMACS_VERSION:-30.1}
+        EMACS_BUILD_JOBS: ${QUIVER_EMACS_BUILD_JOBS:-4}
+    init: true
+    ports:
+      - "127.0.0.1:${QUIVER_NOVNC_PORT:-6080}:6080"
+    volumes:
+      - ../..:/checkout:ro
+    environment:
+      QUIVER_COMPOSITOR: ${QUIVER_COMPOSITOR:-1}
+    shm_size: 256m

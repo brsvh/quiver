@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ $(uname -s) != Darwin ]]; then
-    echo 'The native prototype can only be built on macOS.' >&2
+platform=$(uname -s)
+if [[ "$platform" != Darwin && "$platform" != Linux ]]; then
+    echo 'Native builds currently support macOS NS and Linux X11.' >&2
     exit 1
 fi
 EMACS=${EMACS:-emacs}
@@ -21,7 +22,7 @@ case "$arch" in
     *) echo "Unsupported Emacs architecture: $arch" >&2; exit 1 ;;
 esac
 if [[ -z "$EMACS_INCLUDE" ]]; then
-    candidates=("$invocation/../include" "$invocation/../../include" "$invocation/../Resources/include" "$invocation/../Resources" "$HOME/.nix-profile/include" /opt/homebrew/include /usr/local/include)
+    candidates=("$invocation/../include" "$invocation/../../include" "$invocation/../Resources/include" "$invocation/../Resources" "$HOME/.nix-profile/include" /opt/homebrew/include /usr/local/include /usr/include)
     if command -v brew >/dev/null; then
         for formula in "emacs-plus@$major" emacs-plus emacs; do
             if prefix=$(brew --prefix "$formula" 2>/dev/null); then
@@ -42,9 +43,31 @@ fi
 tmp=$(mktemp -d "$PWD/.quiver-build.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 echo "Building for $arch using $EMACS_INCLUDE/emacs-module.h"
-xcrun clang -arch "$target" -fobjc-arc -fmodules -Wall -Wextra -O2 -bundle \
-    -I "$EMACS_INCLUDE" -framework AppKit -framework QuartzCore -framework CoreGraphics \
-    native/quiver.m -o "$tmp/quiver-native$suffix"
-file "$tmp/quiver-native$suffix"
-mv -f "$tmp/quiver-native$suffix" "quiver-native$suffix"
+if [[ "$platform" == Darwin ]]; then
+    xcrun clang -arch "$target" -fobjc-arc -fmodules -Wall -Wextra -O2 -bundle \
+        -I "$EMACS_INCLUDE" -framework AppKit -framework QuartzCore -framework CoreGraphics \
+        native/quiver.m -o "$tmp/quiver-native$suffix"
+    output="quiver-native$suffix"
+else
+    case "$(uname -m)" in
+        aarch64|arm64) host=arm64 ;;
+        x86_64) host=x86_64 ;;
+        *) echo 'Unsupported Linux host architecture' >&2; exit 1 ;;
+    esac
+    if [[ "$target" != "$host" ]]; then
+        echo 'Use a compiler for the running Emacs architecture.' >&2; exit 1
+    fi
+    if ! pkg-config --exists cairo xcb xcb-shape xcb-damage xcb-xfixes; then
+        echo 'Install the Cairo, XCB, Shape, Damage and XFixes development packages.' >&2
+        exit 1
+    fi
+    read -r -a flags <<< "$(pkg-config --cflags cairo xcb xcb-shape xcb-damage xcb-xfixes)"
+    read -r -a libs <<< "$(pkg-config --libs cairo xcb xcb-shape xcb-damage xcb-xfixes)"
+    output="quiver-x11$suffix"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -O2 -fPIC -shared \
+        -I "$EMACS_INCLUDE" "${flags[@]}" native/quiver-x11.c \
+        -o "$tmp/$output" "${libs[@]}" -lm
+fi
+file "$tmp/$output"
+mv -f "$tmp/$output" "$output"
 echo "Build complete. Restart Emacs if an earlier module was loaded."

@@ -1,0 +1,9 @@
+.git
+*.elc
+*.eln
+*.so
+*.dylib
+*.dll
+.quiver-build.*
+quiver-autoloads.el
+quiver-pkg.el
