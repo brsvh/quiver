@@ -15,6 +15,28 @@
   :type 'number
   :group 'quiver)
 
+(defcustom quiver-activation 'point
+  "Choose what activates semantic binding annotations.
+`point' follows the editing cursor, `hover' follows the mouse pointer,
+and `both' follows point after commands and the pointer after mouse motion.
+Hover is restricted to the selected ordinary window; on text terminals
+all three choices follow point.  May be set buffer-locally."
+  :type '(choice (const point) (const hover) (const both))
+  :group 'quiver)
+
+(defcustom quiver-hover-delay 0.15
+  "Seconds a mouse hit must remain at the same glyph before an uncached query.
+Unlike `quiver-idle-delay', this is elapsed time, not keyboard idle time."
+  :type 'number
+  :group 'quiver)
+
+(defcustom quiver-hover-poll-interval 0.1
+  "Seconds between passive mouse samples, with a minimum of 0.05.
+Sampling runs only in a focused, selected, GUI Quiver buffer with hover
+enabled.  Point-only mode and terminals never start the polling timer."
+  :type 'number
+  :group 'quiver)
+
 (defcustom quiver-highlight-references t
   "Whether to highlight occurrences alongside native arrows.
 When native rendering is unavailable, highlights are always displayed."
@@ -48,7 +70,7 @@ Zero disables the cache.  Active annotations are not polled for expiry."
 (cl-defstruct quiver-query
   "Immutable snapshot passed to a semantic provider.
 Positions are Emacs buffer positions, not LSP coordinates."
-  buffer window position tick provider context-function context file bounds generation)
+  buffer window position tick provider context-function context file bounds generation activation)
 
 (cl-defstruct quiver-result
   "Semantic result for the query buffer, using half-open integer ranges.
@@ -80,6 +102,11 @@ can use it to identify a connection or a semantic revision.")
 (defvar quiver--active nil)
 (defvar quiver--managed-buffers nil)
 (defvar quiver--observe-timer nil)
+(defvar quiver--hover-timer nil)
+(defvar quiver--hover-interval nil)
+(defvar quiver--hover-owner nil)
+(defvar quiver--hover-source nil)
+(defvar quiver--hover-last-sample nil)
 
 ;; A conservative generation protects against edits in other managed files
 ;; and saves of any visited file, without performing project discovery on
@@ -93,20 +120,135 @@ can use it to identify a connection or a semantic revision.")
 (defvar-local quiver--requests 0)
 (defvar-local quiver--last-request-ms nil)
 
+(defun quiver--hover-enabled-p (window)
+  "Whether the current buffer wants GUI pointer input in WINDOW."
+  (and (memq quiver-activation '(hover both))
+       (display-graphic-p (window-frame window))))
+
+(defun quiver--hover-reset-input ()
+  "Forget pointer ownership without changing point or selection."
+  (setq quiver--hover-owner nil
+        quiver--hover-source nil
+        quiver--hover-last-sample nil))
+
+(defun quiver--hover-stop ()
+  "Release the passive sampling timer and all pointer state."
+  (when (timerp quiver--hover-timer)
+    (cancel-timer quiver--hover-timer))
+  (setq quiver--hover-timer nil quiver--hover-interval nil)
+  (quiver--hover-reset-input))
+
+(defun quiver--mouse-sample ()
+  "Read frame-relative mouse coordinates without consuming mouse events."
+  (condition-case nil (mouse-pixel-position) (error nil)))
+
+(defun quiver--hover-hit (window posn)
+  "Return the actual buffer character under POSN in WINDOW, or nil.
+Reject nontext areas, display strings/images, whitespace, invisible text
+and virtual space rather than querying the nearest insertion point."
+  (when (and posn (eq (posn-window posn) window)
+             (null (posn-area posn)) (null (posn-object posn)))
+    (let ((position (posn-point posn))
+          (offset (posn-object-x-y posn))
+          (size (posn-object-width-height posn)))
+      (when (and (integerp position)
+                 (consp offset) (consp size)
+                 (numberp (car offset)) (numberp (cdr offset))
+                 (numberp (car size)) (numberp (cdr size))
+                 (<= 0 (car offset)) (< (car offset) (car size))
+                 (<= 0 (cdr offset)) (< (cdr offset) (cdr size)))
+        (with-current-buffer (window-buffer window)
+          (when (and (<= (point-min) position)
+                     (< position (point-max))
+                     (not (invisible-p position))
+                     (not (= (char-syntax (char-after position)) 32)))
+            position))))))
+
+(defun quiver--hover-position (window sample)
+  "Resolve a frame-relative mouse SAMPLE to visible text in WINDOW.
+Use frame coordinates directly so header lines, fringes and margins
+are interpreted by Emacs's own hit tester, not manual arithmetic."
+  (let ((frame (window-frame window)))
+    (when (and (consp sample) (eq (car sample) frame)
+               (consp (cdr sample))
+               (natnump (cadr sample)) (natnump (cddr sample))
+               (frame-pointer-visible-p frame))
+      (condition-case nil
+          (let ((mouse-prefer-closest-glyph nil))
+            (quiver--hover-hit
+             window (posn-at-x-y (cadr sample) (cddr sample) frame)))
+        (error nil)))))
+
+(defun quiver--input-target (window)
+  "Return (ACTIVATION . POSITION) for the current ordinary WINDOW.
+Mouse coordinates are sampled again when validating an async response.
+This never moves point, selects a window, or installs mouse bindings."
+  (cond
+   ((not (quiver--hover-enabled-p window))
+    (cons 'point (window-point window)))
+   ;; Do not compete with mouse drags or another package's tracking loop.
+   (track-mouse nil)
+   (t
+    (let ((owner (list window (window-buffer window) quiver-activation))
+          (sample (quiver--mouse-sample)))
+      (cond
+       ((not (equal owner quiver--hover-owner))
+        (setq quiver--hover-owner owner
+              quiver--hover-source (if (eq quiver-activation 'hover) 'hover 'point)))
+       ((and (eq quiver-activation 'both)
+             (not (equal sample quiver--hover-last-sample)))
+        (setq quiver--hover-source 'hover)))
+      (setq quiver--hover-last-sample sample)
+      (if (eq quiver--hover-source 'point)
+          (cons 'point (window-point window))
+        (when-let ((position (quiver--hover-position window sample)))
+          (cons 'hover position)))))))
+
+(defun quiver--hover-tick ()
+  "Observe passive pointer movement, without interfering with active input."
+  (when (and quiver--hover-timer (not track-mouse) (not (input-pending-p)))
+    (quiver--observe)))
+
+(defun quiver--hover-sync ()
+  "Run mouse polling only while the selected window actually needs it."
+  (let ((window (selected-window))
+        (interval (max 0.05 quiver-hover-poll-interval)))
+    (if (and quiver--managed-buffers
+             (quiver--semantic-window-p window)
+             (with-current-buffer (window-buffer window)
+               (and quiver-mode (functionp quiver-provider-function)
+                    (quiver--hover-enabled-p window))))
+        (unless (and (timerp quiver--hover-timer)
+                     (equal interval quiver--hover-interval))
+          (quiver--hover-stop)
+          (setq quiver--hover-interval interval
+                quiver--hover-timer
+                (run-at-time interval interval #'quiver--hover-tick)))
+      (quiver--hover-stop))))
+
+(defun quiver--post-command ()
+  "In combined mode let commands restore point ownership, then observe."
+  (when (and (eq quiver-activation 'both)
+             (eq (current-buffer) (window-buffer (selected-window))))
+    (quiver--hover-reset-input))
+  (quiver--observe))
+
 (defun quiver--snapshot ()
   (let ((window (selected-window)))
     (when (quiver--semantic-window-p window)
       (with-current-buffer (window-buffer window)
         (when (and quiver-mode (functionp quiver-provider-function))
           (condition-case err
-              (make-quiver-query
-               :buffer (current-buffer) :window window :position (window-point window)
-               :tick (buffer-chars-modified-tick) :provider quiver-provider-function
-               :context-function quiver-provider-context-function
-               :context (when quiver-provider-context-function
-                          (funcall quiver-provider-context-function))
-               :file buffer-file-name :bounds (cons (point-min) (point-max))
-               :generation quiver--workspace-generation)
+              (when-let ((target (quiver--input-target window)))
+                (make-quiver-query
+                 :buffer (current-buffer) :window window :position (cdr target)
+                 :activation (car target)
+                 :tick (buffer-chars-modified-tick) :provider quiver-provider-function
+                 :context-function quiver-provider-context-function
+                 :context (when quiver-provider-context-function
+                            (funcall quiver-provider-context-function))
+                 :file buffer-file-name :bounds (cons (point-min) (point-max))
+                 :generation quiver--workspace-generation))
             (error
              (message "Quiver provider context: %s" (error-message-string err))
              nil)))))))
@@ -303,8 +445,15 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
          (when (eq state quiver--active) (quiver--dispose))
          (message "Quiver provider: %s" (error-message-string err)))))))
 
+(defun quiver--schedule-request (state)
+  "Debounce STATE using elapsed time for hover and idle time for point."
+  (if (eq (quiver-query-activation (quiver--controller-query state)) 'hover)
+      (run-at-time (max 0 quiver-hover-delay) nil #'quiver--request state)
+    (run-with-idle-timer (max 0 quiver-idle-delay) nil #'quiver--request state)))
+
 (defun quiver--observe (&rest _)
   "Debounce changed semantic contexts; leave geometry updates to the renderer."
+  (quiver--hover-sync)
   (let* ((query (quiver--snapshot))
          (state quiver--active)
          (old (and state (quiver--controller-query state))))
@@ -319,8 +468,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
           (if-let ((cached (quiver--cache-lookup query)))
               (quiver--deliver next cached t)
             (setf (quiver--controller-timer next)
-                  (run-with-idle-timer (max 0 quiver-idle-delay) nil
-                                       #'quiver--request next))))))))
+                  (quiver--schedule-request next))))))))
 
 (defun quiver--schedule-observe (&rest _)
   "Observe window changes outside redisplay hooks."
@@ -370,8 +518,10 @@ The delete hook runs before the frame is gone, so observe again later."
              (eq (current-buffer) (quiver-query-buffer
                                   (quiver--controller-query quiver--active))))
     (quiver--dispose))
-  (unless quiver--managed-buffers
-    (remove-hook 'post-command-hook #'quiver--observe)
+  (if quiver--managed-buffers
+      (quiver--schedule-observe)
+    (remove-hook 'post-command-hook #'quiver--post-command)
+    (quiver--hover-stop)
     (remove-hook 'after-save-hook #'quiver--file-saved)
     (remove-hook 'window-state-change-functions #'quiver--schedule-observe)
     (remove-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
@@ -394,7 +544,7 @@ The delete hook runs before the frame is gone, so observe again later."
         (add-hook 'after-change-functions #'quiver--edited nil t)
         (add-hook 'kill-buffer-hook #'quiver--unregister nil t)
         (add-hook 'change-major-mode-hook #'quiver--unregister nil t)
-        (add-hook 'post-command-hook #'quiver--observe)
+        (add-hook 'post-command-hook #'quiver--post-command)
         (add-hook 'after-save-hook #'quiver--file-saved)
         (add-hook 'window-state-change-functions #'quiver--schedule-observe)
         (add-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
@@ -441,6 +591,12 @@ The delete hook runs before the frame is gone, so observe again later."
                                (t "no binding"))
                          (quiver--controller-result state)
                          (quiver--controller-render-error state)))))
+    (setq info
+          (concat info
+                  (format " | activation: %S | input: %S"
+                          quiver-activation
+                          (and state (quiver-query-activation
+                                      (quiver--controller-query state))))))
     (message "%s" info)
     info))
 

@@ -92,13 +92,49 @@ are headless. GUI geometry and mouse interaction remain manual tests.
 ## Configuration
 
 - `quiver-backend`: `auto` (native where available, otherwise highlights) or `highlight`.
-- `quiver-idle-delay`: 0.2 seconds by default for uncached bindings.
+- `quiver-activation`: `point` (default), `hover`, or `both`.
+- `quiver-idle-delay`: 0.2 seconds by default for uncached point bindings.
+- `quiver-hover-delay`: 0.15 seconds of stable pointer hits before an uncached hover request.
+- `quiver-hover-poll-interval`: 0.1 seconds between passive pointer samples (minimum 0.05).
 - `quiver-cache-size`, `quiver-cache-ttl`: 32 positive results per buffer, expiring 15 seconds after the original response. Set either to zero to disable reuse across bindings.
 - `quiver-highlight-references`: whether to highlight endpoints alongside arrows; fallback always highlights.
 - `quiver-line-width`, `quiver-opacity`, `quiver-max-arrows`: appearance and visible arrow limit.
 - Faces: `quiver-definition`, `quiver-reference`, `quiver-stroke`.
 - `quiver-eglot-reference-fallback`: use references if document highlights are unsupported; disable if workspace queries are too expensive.
 - `quiver-eglot-request-timeout`: seconds per semantic request, default 3.
+
+### Mouse hover
+
+For DrRacket-style pointer activation, set:
+
+```elisp
+(setq quiver-activation 'hover)
+;; Or use both keyboard and mouse:
+(setq quiver-activation 'both)
+```
+
+In `both` mode, point is initially authoritative. An editing command
+returns to point; subsequent mouse movement switches to hover. Hover
+inspects the text under the pointer without moving point or selecting
+another window. Moving over whitespace, display objects, fringes, a
+modeline, or outside the selected window clears hover annotations.
+The pointer is remapped on each sample so scrolling and redisplay
+can change the target even if the mouse has not moved. In combined mode
+a scroll command returns authority to point, just like other commands.
+
+The first version intentionally targets the selected ordinary window
+only. Polling is opt-in, stops on focus loss or when leaving a managed
+GUI buffer, and skips active mouse tracking. There are no mouse key
+bindings or changes to `track-mouse`. Text terminals fall back to point.
+
+Try `make demo`, set `quiver-activation` to `both` with `M-:`, and
+move the mouse between the nested bindings without moving point.
+Also test whitespace, window edges, scrolling, dragging to select text,
+and returning to keyboard input. Batch tests exercise synthetic hits,
+ownership handoff, timer cleanup and late-response rejection; real GUI
+hit testing and mouse interaction must still be verified on a desktop.
+
+### Cache and performance
 
 Previously inspected bindings appear immediately when revisited within the
 cache lifetime, including when the same buffer is shown in another split.
@@ -155,9 +191,9 @@ The Eglot adapter uses standard asynchronous definition and document-highlight r
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 59 ERT tests; see the GitHub Actions checks for automated test and build status.
+This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 67 ERT tests; see the GitHub Actions checks for automated test and build status.
 
-- One active editor window across the session; no simultaneous or cross-file arrows. Automatic annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
+- One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and heuristic Bézier routing.
 - Initial native view selection uses temporary frame-title matching, then a weak view reference.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
