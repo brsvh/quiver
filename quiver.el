@@ -36,6 +36,24 @@ The default was verified with the Milestone 0 macOS prototype."
   "Maximum number of visible arrows, subject to the native limit of 100."
   :type 'integer)
 
+(defcustom quiver-routing 'adaptive
+  "How to arrange arrows when several references share a definition.
+`adaptive' uses compact curves, side-specific lanes and fanned source
+anchors.  `classic' retains the original independent-curve heuristic."
+  :type '(choice (const adaptive) (const classic))
+  :group 'quiver)
+
+(defcustom quiver-arrow-gap 3.0
+  "Distance in logical pixels between an adaptive arrow and its identifier."
+  :type 'number
+  :group 'quiver)
+
+(defcustom quiver-lane-spacing 8.0
+  "Preferred separation in logical pixels between adaptive arrow lanes.
+Lanes compress when the window has insufficient room."
+  :type 'number
+  :group 'quiver)
+
 (defconst quiver--directory
   (file-name-directory (or load-file-name buffer-file-name default-directory)))
 
@@ -201,6 +219,167 @@ This is a simple routing heuristic, not an obstacle-avoidance algorithm."
                 outer (quiver--clamp outer 1.0 (1- width)))
           (quiver--float-vector start-x sy outer sy outer ty end-x ty))))))
 
+(defun quiver--rect-mid (rect axis)
+  "Return RECT's center coordinate along AXIS (0 for x, 1 for y)."
+  (/ (+ (nth axis rect) (nth (+ axis 2) rect)) 2.0))
+
+(defun quiver--rect-overlap-p (a b)
+  "Whether rectangles A and B have overlapping interiors."
+  (and (< (nth 0 a) (nth 2 b)) (< (nth 0 b) (nth 2 a))
+       (< (nth 1 a) (nth 3 b)) (< (nth 1 b) (nth 3 a))))
+
+(defun quiver--rect-less-p (a b)
+  "Lexicographic geometry order, independent of provider response order."
+  (cl-loop for x in a for y in b
+           when (/= x y) return (< x y)))
+
+(defun quiver--target-distance (source target)
+  "Squared center distance, used to prioritize nearby visible references."
+  (let ((dx (- (quiver--rect-mid source 0) (quiver--rect-mid target 0)))
+        (dy (- (quiver--rect-mid source 1) (quiver--rect-mid target 1))))
+    (+ (* dx dx) (* dy dy))))
+
+(defun quiver--ordered-targets (source targets)
+  "Deduplicate TARGETS and order by distance, then geometry.
+Do not mutate the caller's list or draw overlapping/self connections."
+  (sort (delete-dups
+         (cl-remove-if (lambda (rect) (quiver--rect-overlap-p source rect))
+                       (copy-sequence targets)))
+        (lambda (a b)
+          (let ((da (quiver--target-distance source a))
+                (db (quiver--target-distance source b)))
+            (if (= da db) (quiver--rect-less-p a b) (< da db))))))
+
+(defun quiver--route-room (source target side width height gap inset)
+  "Available depth outside both endpoints along SIDE, after GAP and INSET."
+  (- (pcase side
+       ('top (min (nth 1 source) (nth 1 target)))
+       ('bottom (- height (max (nth 3 source) (nth 3 target))))
+       ('left (min (nth 0 source) (nth 0 target)))
+       ('right (- width (max (nth 2 source) (nth 2 target)))))
+     gap inset))
+
+(defun quiver--route-side (source target width height gap inset)
+  "Choose a usable side for SOURCE and TARGET, or nil in a cramped clip.
+Same-row connections prefer above; other connections prefer the target's
+horizontal direction.  Switch sides if the preferred lane lacks room.
+Never clamp an arrow through its identifier to force a fit."
+  (let* ((same-row (and (< (nth 1 source) (nth 3 target))
+                        (< (nth 1 target) (nth 3 source))))
+         (preferred (if same-row 'top
+                      (if (< (quiver--rect-mid target 0)
+                             (quiver--rect-mid source 0))
+                          'left 'right)))
+         (other (pcase preferred
+                  ('top 'bottom) ('left 'right) ('right 'left)))
+         (room (quiver--route-room source target preferred width height gap inset))
+         (alternative (quiver--route-room source target other width height gap inset)))
+    (cond
+     ((>= room 10.0) preferred)
+     ((and (>= alternative 3.0) (> alternative room)) other)
+     ((>= room 3.0) preferred))))
+
+(defun quiver--route-axis (side)
+  "Coordinate parallel to the edge from which SIDE departs."
+  (if (memq side '(top bottom)) 0 1))
+
+(defun quiver--route-bend (source target side)
+  "Scale the bend with line height and separation, within compact limits."
+  (let* ((axis (quiver--route-axis side))
+         (distance (abs (- (quiver--rect-mid source axis)
+                           (quiver--rect-mid target axis))))
+         (line-height (max (- (nth 3 source) (nth 1 source))
+                           (- (nth 3 target) (nth 1 target)))))
+    (quiver--clamp (+ (* 0.5 line-height) (* 0.16 distance)) 8.0 42.0)))
+
+(defun quiver--adaptive-curve (source target side depth fraction gap)
+  "A cubic with a perpendicular final tangent and a fanned source anchor.
+FRACTION is the location along SOURCE's edge, DEPTH is the lane's bend,
+and GAP keeps both endpoints outside the identifier rectangles."
+  (let* ((axis (quiver--route-axis side))
+         (edge (pcase side ('left 0) ('top 1) ('right 2) ('bottom 3)))
+         (sign (if (memq side '(top left)) -1.0 1.0))
+         (from (+ (nth axis source)
+                  (* fraction (- (nth (+ axis 2) source) (nth axis source)))))
+         (to (quiver--rect-mid target axis))
+         (start (+ (nth edge source) (* sign gap)))
+         (end (+ (nth edge target) (* sign gap)))
+         (outer (+ (if (< sign 0) (min start end) (max start end))
+                   (* sign depth))))
+    (if (= axis 0)
+        (quiver--float-vector from start from outer to outer to end)
+      (quiver--float-vector start from outer from outer to end to))))
+
+(defun quiver--route-group (source targets side width height gap inset)
+  "Route one side's TARGETS, ordered nearest first.
+Spread the source anchors by projected target position.  The lane spacing
+compresses to the smallest available corridor in this group rather than
+clamping every outer control point to the same boundary."
+  (let* ((count (length targets))
+         (room (apply #'min
+                      (mapcar (lambda (target)
+                                (quiver--route-room source target side
+                                                    width height gap inset))
+                              targets)))
+         (desired (quiver--route-bend source (car targets) side))
+         (base (min desired (if (= count 1) room
+                              (max 3.0 (* 0.55 room)))))
+         (step (if (= count 1) 0.0
+                 (min (max 0.0 quiver-lane-spacing)
+                      (/ (- room base) (float (1- count))))))
+         (axis (quiver--route-axis side))
+         (fan-order
+          (sort (copy-sequence targets)
+                (lambda (a b)
+                  (let ((ma (quiver--rect-mid a axis))
+                        (mb (quiver--rect-mid b axis)))
+                    (if (= ma mb) (quiver--rect-less-p a b) (< ma mb)))))))
+    (cl-loop for target in targets for lane from 0
+             for rank = (cl-position target fan-order :test #'equal)
+             for fraction = (if (= count 1) 0.5
+                              (+ 0.2 (* 0.6 (/ rank (float (1- count))))))
+             collect (quiver--adaptive-curve
+                      source target side (+ base (* lane step)) fraction gap))))
+
+(defun quiver--route-curves (source targets width height limit)
+  "Arrange up to LIMIT visible connections from SOURCE in the given clip.
+Adaptive routing is deterministic, prioritizes nearby references and
+avoids overlapping endpoint rectangles.  It does not inspect unrelated
+glyphs for global obstacle avoidance."
+  (when (and source (> limit 0) (>= width 3) (>= height 3))
+    (if (eq quiver-routing 'classic)
+        (let (result)
+          (dolist (target targets)
+            (when (< (length result) limit)
+              (when-let ((curve (quiver--curve source target width height (length result))))
+                (push curve result))))
+          (nreverse result))
+      (let ((gap (max 0.5 quiver-arrow-gap))
+            (inset (+ 0.5 (/ (quiver--clamp quiver-line-width 0.1 20.0) 2.0)))
+            (count 0) groups)
+        (dolist (target (quiver--ordered-targets source targets))
+          (when (< count limit)
+            (when-let ((side (quiver--route-side source target width height gap inset)))
+              (push target (alist-get side groups))
+              (cl-incf count))))
+        (cl-loop for side in '(top bottom left right)
+                 for group = (nreverse (alist-get side groups))
+                 when group append (quiver--route-group source group side
+                                                        width height gap inset))))))
+
+(defun quiver--visible-target-rects (ranges window width height)
+  "Collect visible endpoint rectangles, cheaply excluding offscreen ranges.
+A real glyph rectangle is still required after the buffer-position check."
+  (let ((start (window-start window))
+        (end (window-end window)))
+    (cl-loop for range in ranges
+             for positions = (quiver--range-positions range)
+             for rect = (and positions
+                             (<= start (car positions))
+                             (or (null end) (<= (cdr positions) end))
+                             (quiver--range-rect range window width height))
+             when rect collect rect)))
+
 (defun quiver--style (frame)
   "Convert the customized stroke face to the native RGBA/width vector."
   (let* ((name (face-foreground 'quiver-stroke frame t))
@@ -291,13 +470,11 @@ A delayed callback for EXPECTED must not touch a replacement session."
                                 ((quiver--session-calibration session)
                                  (list (quiver--float-vector 20 20 100 20 100 80 160 80)))
                                 ((and source (> limit 0))
-                                 (let ((result nil))
-                                   (dolist (range (quiver--session-targets session))
-                                     (when (< (length result) limit)
-                                       (when-let* ((target (quiver--range-rect range window width height))
-                                                   (curve (quiver--curve source target width height (length result))))
-                                         (push curve result))))
-                                   (nreverse result))))))
+                                 (quiver--route-curves
+                                  source
+                                  (quiver--visible-target-rects
+                                   (quiver--session-targets session) window width height)
+                                  width height limit)))))
                   (setf (quiver--session-last-geometry session)
                         (list :clip clip :curves curves :source source))
                   (if curves
@@ -509,6 +686,7 @@ Returns the session; `quiver-clear' releases it."
 (autoload 'quiver-build-native "quiver-build" nil t)
 (autoload 'quiver-mode "quiver-mode" nil t)
 (autoload 'quiver-semantic-demo "quiver-mock" nil t)
+(autoload 'quiver-routing-demo "quiver-mock" nil t)
 
 (provide 'quiver)
 ;;; quiver.el ends here

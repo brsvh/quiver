@@ -58,5 +58,43 @@ This is a test double, not a Scheme parser or a textual search provider."
     (backward-char 3)
     (quiver-mode 1)))
 
+;;;###autoload
+(defun quiver-routing-demo ()
+  "Open a deterministic dense-binding fixture for comparing arrow routing.
+No language server or evaluation of the Scheme source is required."
+  (interactive)
+  (require 'scheme)
+  (let ((buffer (generate-new-buffer "*quiver-routing-demo*"))
+        definition references)
+    (switch-to-buffer buffer)
+    (scheme-mode)
+    (insert ";; Dense binding: compare adaptive and classic routing.\n"
+            ";; M-: (setq quiver-routing 'classic) RET, then M-x quiver-refresh.\n"
+            ";; Try adaptive again, narrow the window, or lower quiver-max-arrows.\n\n")
+    (cl-labels ((token (&optional defining)
+                  (let ((start (point)))
+                    (insert "result")
+                    (if defining
+                        (setq definition (cons start (point)))
+                      (push (cons start (point)) references)))))
+      (insert "(define (earlier)\n  (+ ") (token) (insert " ") (token)
+      (insert " (* 2 ") (token) (insert ")))\n\n")
+      (insert "(define ") (token t) (insert " 10)\n\n")
+      (insert "(define (later x)\n  (list ") (token)
+      (insert " (+ x ") (token) (insert ")\n        ") (token)
+      (insert " (* ") (token) (insert " ") (token) (insert ")\n        ")
+      (token) (insert " (+ 1 ") (token) (insert ")))\n\n")
+      (insert "(display ") (token) (insert ")\n"))
+    (setq quiver-mock--bindings
+          (list (make-quiver-result :definition definition
+                                    :references (nreverse references)))
+          quiver-mock--tick (buffer-chars-modified-tick)
+          quiver-provider-function #'quiver-mock-provider
+          buffer-read-only t)
+    (set-buffer-modified-p nil)
+    (setq buffer-undo-list nil)
+    (goto-char (car definition))
+    (quiver-mode 1)))
+
 (provide 'quiver-mock)
 ;;; quiver-mock.el ends here

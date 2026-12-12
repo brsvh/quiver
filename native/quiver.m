@@ -105,7 +105,8 @@ static CGPoint point(double x, double y, double height, bool flip_y)
     return CGPointMake(x, flip_y ? height - y : y);
 }
 
-static void add_curve(CGMutablePathRef path, const double *p, double height, bool flip_y)
+static void add_curve(CGMutablePathRef path, const double *p, double height,
+                      bool flip_y, double stroke_width)
 {
     CGPoint a = point(p[0], p[1], height, flip_y);
     CGPoint b = point(p[2], p[3], height, flip_y);
@@ -114,13 +115,18 @@ static void add_curve(CGMutablePathRef path, const double *p, double height, boo
     CGPathMoveToPoint(path, NULL, a.x, a.y);
     CGPathAddCurveToPoint(path, NULL, b.x, b.y, c.x, c.y, d.x, d.y);
 
-    /* Open arrowhead follows the final tangent of the cubic. */
+    /* Scale the open chevron with stroke width, but keep it shorter
+     * than the final control segment and the endpoint separation.
+     * Compact curves should not get oversized or backwards-looking heads. */
     double dx = d.x - c.x, dy = d.y - c.y;
     double length = hypot(dx, dy);
-    if (length < 0.001) return;
+    double chord = hypot(d.x - a.x, d.y - a.y);
+    double desired = fmax(5.0, fmin(12.0, 4.5 * stroke_width));
+    double back = fmin(desired, fmin(0.8 * length, 0.55 * chord));
+    if (back < 2.0) return;
     dx /= length;
     dy /= length;
-    double back = 8.0, spread = 4.0;
+    double spread = 0.45 * back;
     CGPathMoveToPoint(path, NULL, d.x - back*dx - spread*dy,
                                  d.y - back*dy + spread*dx);
     CGPathAddLineToPoint(path, NULL, d.x, d.y);
@@ -210,7 +216,7 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
         CGMutablePathRef path = CGPathCreateMutable();
         if (!path) return fail(env, "Quiver: could not allocate path");
         for (ptrdiff_t i = 0; i < n; i++)
-            add_curve(path, curves[i], clip[3], flip_y);
+            add_curve(path, curves[i], clip[3], flip_y, style[4]);
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];

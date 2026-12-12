@@ -99,6 +99,9 @@ are headless. GUI geometry and mouse interaction remain manual tests.
 - `quiver-cache-size`, `quiver-cache-ttl`: 32 positive results per buffer, expiring 15 seconds after the original response. Set either to zero to disable reuse across bindings.
 - `quiver-highlight-references`: whether to highlight endpoints alongside arrows; fallback always highlights.
 - `quiver-line-width`, `quiver-opacity`, `quiver-max-arrows`: appearance and visible arrow limit.
+- `quiver-routing`: `adaptive` (default) or `classic` (the previous algorithm).
+- `quiver-arrow-gap`: adaptive endpoint clearance, default 3 logical pixels.
+- `quiver-lane-spacing`: preferred adaptive lane separation, default 8 logical pixels.
 - Faces: `quiver-definition`, `quiver-reference`, `quiver-stroke`.
 - `quiver-eglot-reference-fallback`: use references if document highlights are unsupported; disable if workspace queries are too expensive.
 - `quiver-eglot-request-timeout`: seconds per semantic request, default 3.
@@ -133,6 +136,26 @@ Also test whitespace, window edges, scrolling, dragging to select text,
 and returning to keyboard input. Batch tests exercise synthetic hits,
 ownership handoff, timer cleanup and late-response rejection; real GUI
 hit testing and mouse interaction must still be verified on a desktop.
+
+### Arrow appearance
+
+Adaptive routing prioritizes nearby visible references, removes duplicate
+or overlapping endpoint rectangles, and allocates lanes independently
+above, below, to the left and to the right of a binding. Source anchors
+fan out along the relevant edge, short arcs use smaller bends, and lanes
+compress near window edges. If neither appropriate side has enough
+clearance, the connection is omitted rather than crossing its endpoint.
+Endpoint geometry remains single-row and the router is not a general
+text obstacle-avoidance solver.
+
+The native renderer scales the open arrowhead with stroke width and limits
+it to the available terminal segment and endpoint separation. Its calling
+convention is unchanged; rebuild the native module for the improved heads.
+
+Try `make routing-demo` (or `M-x quiver-routing-demo`) for a dense binding
+fixture without a language server. Compare `adaptive` and `classic` by
+setting `quiver-routing` and running `M-x quiver-refresh`. Resize the
+window or change the arrow limit to exercise compact lanes.
 
 ### Cache and performance
 
@@ -191,10 +214,10 @@ The Eglot adapter uses standard asynchronous definition and document-highlight r
 
 ## Status and limitations
 
-This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 67 ERT tests; see the GitHub Actions checks for automated test and build status.
+This is an experimental first import of the working prototype, version 0.0.4. The macOS renderer, manual editing demo, nested-binding demo and Python/Eglot demo were exercised successfully on a real macOS Emacs 30.2 setup before the rename. The source includes 76 ERT tests; see the GitHub Actions checks for automated test and build status.
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
-- Visible, single-row endpoints and heuristic Bézier routing.
+- Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
 - Initial native view selection uses temporary frame-title matching, then a weak view reference.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
 - Stale replies are discarded, but server-side request cancellation is not implemented.
