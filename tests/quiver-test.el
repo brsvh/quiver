@@ -104,3 +104,56 @@
             (should (string-prefix-p "quiver-" seen-title))
             (should (equal (frame-parameter frame 'title) "Original"))))
       (set-frame-parameter frame 'title original))))
+
+(ert-deftest quiver-renderer-releases-session-when-window-changes-buffer ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "abc def")
+      (let* ((window (selected-window))
+             (buffer (current-buffer))
+             (source (quiver--make-range '(1 . 4) buffer))
+             (target (quiver--make-range '(5 . 8) buffer))
+             (quiver--session (quiver--session-create
+                               :window window :buffer buffer
+                               :source source :targets (list target)))
+             (quiver--timer nil))
+        (set-window-buffer window buffer)
+        (should (quiver--window-valid-p quiver--session))
+        (with-temp-buffer
+          (set-window-buffer window (current-buffer))
+          (should-not (quiver--session-ready-p quiver--session))
+          (should-not quiver--session)
+          (should-not (marker-buffer (quiver--range-start source)))
+          (should-not (marker-buffer (quiver--range-end target))))))))
+
+(ert-deftest quiver-renderer-ignores-retired-redraw ()
+  (let* ((old (quiver--session-create))
+         (new (quiver--session-create))
+         (quiver--session new)
+         (quiver--timer (run-at-time 3600 nil #'ignore)))
+    (unwind-protect
+        (let ((timer quiver--timer))
+          (quiver--refresh old)
+          (should (eq quiver--session new))
+          (should (eq quiver--timer timer)))
+      (cancel-timer quiver--timer))))
+
+(ert-deftest quiver-renderer-manual-pinned-automatic-selected-only ()
+  (save-window-excursion
+    (with-temp-buffer
+      (let* ((first (selected-window))
+             (buffer (current-buffer))
+             (second (split-window-below))
+             (quiver--session (quiver--session-create
+                               :window first :buffer buffer))
+             (hidden 0))
+        (set-window-buffer first buffer)
+        (set-window-buffer second buffer)
+        (select-window second)
+        (cl-letf (((symbol-function 'quiver--native-hide)
+                   (lambda () (cl-incf hidden))))
+          (should (quiver--session-ready-p quiver--session))
+          (setf (quiver--session-selected-only quiver--session) t)
+          (should-not (quiver--session-ready-p quiver--session))
+          (should (= hidden 1))
+          (should quiver--session))))))

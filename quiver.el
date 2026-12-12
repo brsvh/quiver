@@ -52,7 +52,7 @@ The default was verified with the Milestone 0 macOS prototype."
   start end)
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
-  window buffer source targets calibration last-geometry last-error)
+  window buffer source targets selected-only calibration last-geometry last-error)
 
 ;; Milestone 1 deliberately has one active overlay at a time.  The session owns
 ;; a window (not merely a buffer), so split windows have unambiguous geometry.
@@ -219,61 +219,95 @@ This is a simple routing heuristic, not an obstacle-avoidance algorithm."
     (and (window-live-p window) (buffer-live-p buffer)
          (eq (window-buffer window) buffer))))
 
-(defun quiver--refresh ()
-  "Update the active overlay after redisplay."
-  (setq quiver--timer nil)
-  (when-let ((session quiver--session))
-    (let ((quiver--refreshing t))
-      (condition-case err
-          (cond
-           ((not (quiver--window-valid-p session)) (quiver-clear))
-           ((not (eq (frame-visible-p (window-frame (quiver--session-window session))) t))
-            (quiver--native-hide)
-            (setf (quiver--session-last-geometry session) nil))
-           (t
-            (redisplay t)
-            ;; Redisplay can run hooks.  Do not use a cleared/replaced session.
-            (when (and (eq session quiver--session)
-                       (quiver--window-valid-p session))
-              (let* ((window (quiver--session-window session))
-                     (edges (window-inside-pixel-edges window))
-                     (width (- (nth 2 edges) (nth 0 edges)))
-                     (height (- (nth 3 edges) (nth 1 edges)))
-                     (clip (quiver--float-vector (nth 0 edges) (nth 1 edges) width height))
-                     (source (quiver--range-rect (quiver--session-source session)
-                                                         window width height))
-                     (limit (max 0 (min 100 quiver-max-arrows)))
-                     (curves (cond
-                              ((or (< width 3) (< height 3)) nil)
-                              ((quiver--session-calibration session)
-                               (list (quiver--float-vector 20 20 100 20 100 80 160 80)))
-                              ((and source (> limit 0))
-                               (let ((result nil))
-                                 (dolist (range (quiver--session-targets session))
-                                   (when (< (length result) limit)
-                                     (when-let* ((target (quiver--range-rect range window width height))
-                                                 (curve (quiver--curve source target width height (length result))))
-                                       (push curve result))))
-                                 (nreverse result))))))
-                (setf (quiver--session-last-geometry session)
-                      (list :clip clip :curves curves :source source))
-                (if curves
-                    (quiver-native-update clip (vconcat curves)
-                                                  (quiver--style (window-frame window))
-                                                  quiver-flip-y)
-                  (quiver--native-hide))
-                (setf (quiver--session-last-error session) nil)))))
-        (error
-         (ignore-errors (quiver--native-hide))
-         (unless (equal err (quiver--session-last-error session))
-           (message "Quiver: %s" (error-message-string err)))
-         (setf (quiver--session-last-error session) err))))))
+(defun quiver--frame-active-p (frame)
+  "Whether FRAME is eligible for automatic annotations.
+An unknown focus state is not evidence of focus loss."
+  (and (frame-live-p frame)
+       (or (not (display-graphic-p frame))
+           (and (eq (frame-visible-p frame) t)
+                (frame-focus-state frame)))))
+
+(defun quiver--semantic-window-p (window)
+  "Whether WINDOW is the current automatic annotation target."
+  (and (window-live-p window)
+       (eq window (selected-window))
+       (not (window-minibuffer-p window))
+       (not (active-minibuffer-window))
+       (quiver--frame-active-p (window-frame window))))
+
+(defun quiver--session-ready-p (session)
+  "Check SESSION before drawing, hiding or releasing it if necessary.
+Manual sessions remain pinned to their window even when another split is
+selected.  Automatic sessions must still own the current semantic window."
+  (when (eq session quiver--session)
+    (cond
+     ((not (quiver--window-valid-p session))
+      (quiver-clear)
+      nil)
+     ((or (not (eq (frame-visible-p
+                    (window-frame (quiver--session-window session))) t))
+          (and (quiver--session-selected-only session)
+               (not (quiver--semantic-window-p
+                     (quiver--session-window session)))))
+      (quiver--native-hide)
+      (setf (quiver--session-last-geometry session) nil)
+      nil)
+     (t t))))
+
+(defun quiver--refresh (&optional expected)
+  "Update the active overlay after redisplay.
+A delayed callback for EXPECTED must not touch a replacement session."
+  (when (or (null expected) (eq expected quiver--session))
+    (setq quiver--timer nil)
+    (when-let ((session quiver--session))
+      (let ((quiver--refreshing session))
+        (condition-case err
+            (when (quiver--session-ready-p session)
+              (redisplay t)
+              ;; Redisplay may run hooks that change the window or session.
+              (when (quiver--session-ready-p session)
+                (let* ((window (quiver--session-window session))
+                       (edges (window-inside-pixel-edges window))
+                       (width (- (nth 2 edges) (nth 0 edges)))
+                       (height (- (nth 3 edges) (nth 1 edges)))
+                       (clip (quiver--float-vector (nth 0 edges) (nth 1 edges) width height))
+                       (source (quiver--range-rect (quiver--session-source session)
+                                                   window width height))
+                       (limit (max 0 (min 100 quiver-max-arrows)))
+                       (curves (cond
+                                ((or (< width 3) (< height 3)) nil)
+                                ((quiver--session-calibration session)
+                                 (list (quiver--float-vector 20 20 100 20 100 80 160 80)))
+                                ((and source (> limit 0))
+                                 (let ((result nil))
+                                   (dolist (range (quiver--session-targets session))
+                                     (when (< (length result) limit)
+                                       (when-let* ((target (quiver--range-rect range window width height))
+                                                   (curve (quiver--curve source target width height (length result))))
+                                         (push curve result))))
+                                   (nreverse result))))))
+                  (setf (quiver--session-last-geometry session)
+                        (list :clip clip :curves curves :source source))
+                  (if curves
+                      (quiver-native-update clip (vconcat curves)
+                                            (quiver--style (window-frame window))
+                                            quiver-flip-y)
+                    (quiver--native-hide))
+                  (setf (quiver--session-last-error session) nil))))
+          (error
+           ;; A failure in a retired session must not hide the new overlay.
+           (when (eq session quiver--session)
+             (ignore-errors (quiver--native-hide))
+             (setf (quiver--session-last-geometry session) nil)
+             (unless (equal err (quiver--session-last-error session))
+               (message "Quiver: %s" (error-message-string err)))
+             (setf (quiver--session-last-error session) err))))))))
 
 (defun quiver--queue (&rest _)
   "Coalesce redraw requests outside redisplay-sensitive hooks."
-  (when (and quiver--session (not quiver--refreshing)
+  (when (and quiver--session (not (eq quiver--refreshing quiver--session))
              (not (timerp quiver--timer)))
-    (setq quiver--timer (run-with-idle-timer 0.05 nil #'quiver--refresh))))
+    (setq quiver--timer (run-at-time 0.05 nil #'quiver--refresh quiver--session))))
 
 (defun quiver--frame-deleted (frame)
   (when (and quiver--session
@@ -291,6 +325,7 @@ This is a simple routing heuristic, not an obstacle-avoidance algorithm."
   (add-hook 'window-size-change-functions #'quiver--queue)
   (add-hook 'window-configuration-change-hook #'quiver--queue)
   (add-hook 'window-state-change-functions #'quiver--queue)
+  (add-function :after after-focus-change-function #'quiver--queue)
   (add-hook 'delete-frame-functions #'quiver--frame-deleted)
   (add-hook 'kill-emacs-hook #'quiver-clear))
 
@@ -306,6 +341,7 @@ This is a simple routing heuristic, not an obstacle-avoidance algorithm."
     (remove-hook 'window-size-change-functions #'quiver--queue)
     (remove-hook 'window-configuration-change-hook #'quiver--queue)
     (remove-hook 'window-state-change-functions #'quiver--queue)
+    (remove-function after-focus-change-function #'quiver--queue)
     (remove-hook 'delete-frame-functions #'quiver--frame-deleted)
     (remove-hook 'kill-emacs-hook #'quiver-clear)
     (when session

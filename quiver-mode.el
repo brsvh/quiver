@@ -62,7 +62,7 @@ A provider should deliver on the Emacs main thread.")
 
 (defun quiver--snapshot ()
   (let ((window (selected-window)))
-    (when (and (window-live-p window) (not (window-minibuffer-p window)))
+    (when (quiver--semantic-window-p window)
       (with-current-buffer (window-buffer window)
         (when (and quiver-mode (functionp quiver-provider-function))
           (make-quiver-query
@@ -146,6 +146,8 @@ A provider should deliver on the Emacs main thread.")
                         (error
                          (setf (quiver--controller-render-error state) err)
                          nil)))))
+    (when native
+      (setf (quiver--session-selected-only native) t))
     (setf (quiver--controller-renderer state) native)
     ;; Always retain highlights when a native overlay cannot be created.
     (when (or (not native) quiver-highlight-references)
@@ -201,11 +203,25 @@ A provider should deliver on the Emacs main thread.")
 
 (defun quiver--schedule-observe (&rest _)
   "Observe window changes outside redisplay hooks."
-  (unless (timerp quiver--observe-timer)
+  (when (and quiver--managed-buffers (not (timerp quiver--observe-timer)))
     (setq quiver--observe-timer
-          (run-at-time 0 nil (lambda ()
-                               (setq quiver--observe-timer nil)
-                               (quiver--observe))))))
+          (run-at-time 0 nil #'quiver--run-observe))))
+
+(defun quiver--run-observe ()
+  "Observe after focus, minibuffer or window changes have settled."
+  (setq quiver--observe-timer nil)
+  (when quiver--managed-buffers
+    (quiver--observe)))
+
+(defun quiver--semantic-frame-deleted (frame)
+  "Retire an active query before its FRAME disappears.
+The delete hook runs before the frame is gone, so observe again later."
+  (when-let ((state quiver--active))
+    (let ((window (quiver-query-window (quiver--controller-query state))))
+      (when (or (not (window-live-p window))
+                (eq frame (window-frame window)))
+        (quiver--dispose))))
+  (quiver--schedule-observe))
 
 (defun quiver--edited (&rest _)
   (when (and quiver--active
@@ -226,6 +242,10 @@ A provider should deliver on the Emacs main thread.")
   (unless quiver--managed-buffers
     (remove-hook 'post-command-hook #'quiver--observe)
     (remove-hook 'window-state-change-functions #'quiver--schedule-observe)
+    (remove-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
+    (remove-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
+    (remove-hook 'minibuffer-exit-hook #'quiver--schedule-observe)
+    (remove-function after-focus-change-function #'quiver--schedule-observe)
     (remove-hook 'kill-emacs-hook #'quiver--dispose)
     (when (timerp quiver--observe-timer)
       (cancel-timer quiver--observe-timer))
@@ -244,6 +264,10 @@ A provider should deliver on the Emacs main thread.")
         (add-hook 'change-major-mode-hook #'quiver--unregister nil t)
         (add-hook 'post-command-hook #'quiver--observe)
         (add-hook 'window-state-change-functions #'quiver--schedule-observe)
+        (add-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
+        (add-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
+        (add-hook 'minibuffer-exit-hook #'quiver--schedule-observe)
+        (add-function :after after-focus-change-function #'quiver--schedule-observe)
         (add-hook 'kill-emacs-hook #'quiver--dispose)
         (quiver--observe))
     (quiver--unregister)))
