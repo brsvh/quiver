@@ -284,9 +284,31 @@
 (ert-deftest quiver-renderer-selects-only-registered-window-systems ()
   (should (eq quiver--ns-renderer (quiver--renderer-for-system 'ns)))
   (should (eq quiver--x11-renderer (quiver--renderer-for-system 'x)))
-  (should-not (quiver--renderer-for-system 'pgtk))
+  (should (eq quiver--pgtk-renderer (quiver--renderer-for-system 'pgtk)))
   (should-not (quiver--renderer-for-system 'w32))
   (should-not (quiver--renderer-for-system nil)))
+
+(ert-deftest quiver-pgtk-bind-restores-title-on-error ()
+  (let* ((frame (selected-frame))
+         (original (frame-parameter frame 'title))
+         (seen-title nil))
+    (unwind-protect
+        (progn
+          (set-frame-parameter frame 'title "Original")
+          (cl-letf (((symbol-function 'quiver-pgtk-bind)
+                     (lambda (token)
+                       (setq seen-title (frame-parameter frame 'title))
+                       (should (equal token seen-title))
+                       (error "Missing Wayland widget"))))
+            (should-error (quiver--pgtk-bind frame))
+            (should (string-prefix-p "quiver-pgtk-" seen-title))
+            (should (equal (frame-parameter frame 'title) "Original"))))
+      (set-frame-parameter frame 'title original))))
+
+(ert-deftest quiver-pgtk-rejects-terminal-frame ()
+  (unless (display-graphic-p)
+    (should-error (quiver--pgtk-load (selected-frame) quiver--directory)
+                  :type 'user-error)))
 
 (ert-deftest quiver-renderer-dispatches-and-clears-its-own-backend ()
   (save-window-excursion

@@ -45,6 +45,8 @@
                      (unless (and (featurep 'quiver-mode)
                                   (not (featurep 'quiver-native))
                                   (not (featurep 'quiver-x11-native))
+                                  (not (featurep 'quiver-pgtk-native))
+                                  (file-exists-p (expand-file-name "native/quiver-pgtk.c" quiver--directory))
                                   (not (featurep 'quiver-x11-alpha))
                                   (locate-library "quiver-x11-alpha"))
                        (error "Optional native renderer loaded unexpectedly"))

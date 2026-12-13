@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 platform=$(uname -s)
 if [[ "$platform" != Darwin && "$platform" != Linux ]]; then
-    echo 'Native builds currently support macOS NS and Linux X11.' >&2
+    echo 'Native builds support macOS NS and Linux X11/Wayland PGTK.' >&2
     exit 1
 fi
 EMACS=${EMACS:-emacs}
@@ -57,26 +57,40 @@ else
     if [[ "$target" != "$host" ]]; then
         echo 'Use a compiler for the running Emacs architecture.' >&2; exit 1
     fi
-    if ! pkg-config --exists cairo xcb xcb-shape xcb-damage xcb-xfixes; then
-        echo 'Install the Cairo, XCB, Shape, Damage and XFixes development packages.' >&2
-        exit 1
-    fi
-    read -r -a flags <<< "$(pkg-config --cflags cairo xcb xcb-shape xcb-damage xcb-xfixes)"
-    read -r -a libs <<< "$(pkg-config --libs cairo xcb xcb-shape xcb-damage xcb-xfixes)"
-    output="quiver-x11$suffix"
-    "${CC:-cc}" -std=c11 -Wall -Wextra -O2 -fPIC -shared \
-        -I "$EMACS_INCLUDE" "${flags[@]}" native/quiver-x11.c \
-        -o "$tmp/$output" "${libs[@]}" -lm
-    # Smooth rendering is an optional second artifact.  Missing extra
-    # libraries must not prevent users from building the shaped child.
-    if [[ -f native/quiver-x11-alpha.c ]] && pkg-config --exists cairo x11 xext xrender xfixes xdamage; then
-        read -r -a alpha_flags <<< "$(pkg-config --cflags cairo x11 xext xrender xfixes xdamage)"
-        read -r -a alpha_libs <<< "$(pkg-config --libs cairo x11 xext xrender xfixes xdamage)"
-        "${CC:-cc}" -std=c11 -Wall -Wextra -O2 "${alpha_flags[@]}" \
-            native/quiver-x11-alpha.c -o "$tmp/quiver-x11-alpha-helper" "${alpha_libs[@]}" -lm
-        file "$tmp/quiver-x11-alpha-helper"
+    backend=$("$EMACS" -Q --batch --eval '(princ (if (member "PGTK" (split-string system-configuration-features)) "pgtk" "x11"))')
+    if [[ "$backend" == pgtk ]]; then
+        if ! pkg-config --exists gtk+-3.0 cairo; then
+            echo 'Install the GTK 3 and Cairo development packages for PGTK.' >&2
+            exit 1
+        fi
+        read -r -a flags <<< "$(pkg-config --cflags gtk+-3.0 cairo)"
+        read -r -a libs <<< "$(pkg-config --libs gtk+-3.0 cairo)"
+        output="quiver-pgtk$suffix"
+        "${CC:-cc}" -std=c11 -Wall -Wextra -O2 -fPIC -shared \
+            -I "$EMACS_INCLUDE" "${flags[@]}" native/quiver-pgtk.c \
+            -o "$tmp/$output" "${libs[@]}" -lm
     else
-        echo 'Optional ARGB helper not built: install X11, Xext, XRender, XFixes and XDamage development libraries and include native/quiver-x11-alpha.c.'
+        if ! pkg-config --exists cairo xcb xcb-shape xcb-damage xcb-xfixes; then
+            echo 'Install the Cairo, XCB, Shape, Damage and XFixes development packages.' >&2
+            exit 1
+        fi
+        read -r -a flags <<< "$(pkg-config --cflags cairo xcb xcb-shape xcb-damage xcb-xfixes)"
+        read -r -a libs <<< "$(pkg-config --libs cairo xcb xcb-shape xcb-damage xcb-xfixes)"
+        output="quiver-x11$suffix"
+        "${CC:-cc}" -std=c11 -Wall -Wextra -O2 -fPIC -shared \
+            -I "$EMACS_INCLUDE" "${flags[@]}" native/quiver-x11.c \
+            -o "$tmp/$output" "${libs[@]}" -lm
+        # Smooth rendering is an optional second artifact.  Missing extra
+        # libraries must not prevent users from building the shaped child.
+        if [[ -f native/quiver-x11-alpha.c ]] && pkg-config --exists cairo x11 xext xrender xfixes xdamage; then
+            read -r -a alpha_flags <<< "$(pkg-config --cflags cairo x11 xext xrender xfixes xdamage)"
+            read -r -a alpha_libs <<< "$(pkg-config --libs cairo x11 xext xrender xfixes xdamage)"
+            "${CC:-cc}" -std=c11 -Wall -Wextra -O2 "${alpha_flags[@]}" \
+                native/quiver-x11-alpha.c -o "$tmp/quiver-x11-alpha-helper" "${alpha_libs[@]}" -lm
+            file "$tmp/quiver-x11-alpha-helper"
+        else
+            echo 'Optional ARGB helper not built: install X11, Xext, XRender, XFixes and XDamage development libraries and include native/quiver-x11-alpha.c.'
+        fi
     fi
 fi
 file "$tmp/$output"

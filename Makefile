@@ -67,4 +67,4 @@ eglot-demo: all
 	"$(EMACS)" -Q -L . -l quiver-eglot.el --eval '(add-hook (quote eglot-managed-mode-hook) (function quiver-eglot-setup))' examples/demo.py
 
 clean:
-	rm -f quiver-native.so quiver-native.dylib quiver-x11.so quiver-x11-alpha-helper *.elc
+	rm -f quiver-native.so quiver-native.dylib quiver-x11.so quiver-pgtk.so quiver-x11-alpha-helper *.elc

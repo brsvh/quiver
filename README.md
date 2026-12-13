@@ -15,15 +15,15 @@ The macOS renderer draws transparent CoreAnimation vector paths without modifyin
 
 *Quiver in action with Eglot and the Ocotillo Scheme language server.*
 
-**Graphical arrows are available on macOS NS Emacs and Linux X11 Emacs with their optional native modules.** Wayland/PGTK, Windows and terminal frames use highlights.
+**Graphical arrows are available on macOS NS, Linux X11, and Linux native Wayland/PGTK Emacs with their optional native modules.** Windows and terminal frames use highlights.
 
 ## Requirements
 
 - GNU Emacs 30.1 or later. Native Lisp scope analysis requires Emacs 31 or later.
-- For graphical arrows: dynamic-module support and a matching `emacs-module.h` header. On macOS use NS Emacs and the Xcode command-line tools; on Linux use X11 Emacs and the Cairo/XCB/Shape development packages.
+- For graphical arrows: dynamic-module support and a matching `emacs-module.h` header. On macOS use NS Emacs and the Xcode command-line tools; on Linux use X11 Emacs with the Cairo/XCB/Shape development packages or PGTK Emacs on Wayland with GTK 3 and Cairo development packages.
 - For automatic annotations: one of the semantic providers listed above.
 
-Native rendering is optional; the Lisp package and highlighting fallback do not require native build tools. Linux X11 offers a shaped, click-through child window and an optional composited, antialiased renderer with per-pixel opacity.
+Native rendering is optional; the Lisp package and highlighting fallback do not require native build tools. Linux X11 offers a shaped, click-through child window and an optional composited, antialiased renderer with per-pixel opacity. Native Wayland draws antialiased translucent Cairo paths directly into GTK's paint context, without an extra window or compositor-specific protocol.
 
 ## Installation
 
@@ -32,7 +32,7 @@ Native rendering is optional; the Lisp package and highlighting fallback do not 
 ```elisp
 (use-package quiver
   :straight (:host github :repo "vidjuheffex/quiver"
-             :files (:defaults "build.sh" ("native" "native/quiver.m" "native/quiver-x11.c" "native/quiver-x11-alpha.c")))
+             :files (:defaults "build.sh" ("native" "native/quiver.m" "native/quiver-x11.c" "native/quiver-x11-alpha.c" "native/quiver-pgtk.c")))
   :commands (quiver-build-native quiver-eglot-enable)
   :hook ((eglot-managed-mode . quiver-eglot-setup)
          (emacs-lisp-mode . quiver-elisp-setup)))
@@ -73,10 +73,17 @@ or coordinate systems. Use `M-x quiver-lsp-mode-diagnostics` to check eligibilit
 ### Native renderer (optional)
 
 On macOS, install the Xcode command-line tools. On Debian/Ubuntu Linux,
-install `build-essential pkg-config libcairo2-dev libxcb1-dev libxcb-shape0-dev libxcb-damage0-dev libxcb-xfixes0-dev`
-and ensure the matching Emacs module header is available. Run
+install the development packages for your Emacs build:
+
+- X11: `build-essential pkg-config libcairo2-dev libxcb1-dev libxcb-shape0-dev libxcb-damage0-dev libxcb-xfixes0-dev`.
+- Native Wayland (PGTK): `build-essential pkg-config libgtk-3-dev libcairo2-dev`.
+
+Ensure the matching Emacs module header is available. Run
 `M-x quiver-build-native`. This starts an asynchronous compilation buffer
-using the executable of your current Emacs. It never installs tools or
+using the executable of your current Emacs. Linux builds select X11 or PGTK
+from Emacs's compiled features, not the current shell's display variables.
+Wayland antialiasing and opacity are built in; no X11 helper or X11 alpha setting is required.
+It never installs tools or
 downloads dependencies. If the matching header cannot be found, set
 `quiver-native-header-directory` to its directory and try again.
 
@@ -311,7 +318,7 @@ Both LSP adapters share `quiver-lsp.el`: capability-based request selection, ref
 
 ## Status and limitations
 
-Quiver 0.2.0 adds Linux X11 graphical rendering with optional antialiasing and opacity. The macOS renderer, semantic demos, Python/Eglot integration and Emacs 31 Lisp provider have been exercised in a desktop Emacs session. The source includes 106 ERT tests (real Lisp scope tests are skipped without elisp-scope), plus a real lsp-mode stdio integration test. See GitHub Actions for current automated test and build results.
+Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Wayland/PGTK. The macOS renderer, semantic demos, Python/Eglot integration and Emacs 31 Lisp provider have been exercised in a desktop Emacs session. The ERT suite includes real Lisp scope tests (skipped without elisp-scope), plus a real lsp-mode stdio integration test. See GitHub Actions for current automated test and build results.
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
@@ -319,7 +326,8 @@ Quiver 0.2.0 adds Linux X11 graphical rendering with optional antialiasing and o
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
 - Stale replies are discarded. Eglot cancellation is logical only; lsp-mode requests additionally use cancellation tokens.
 - lsp-mode currently requires version 10's position codecs and one ordinary workspace. It honors explicit UTF-8/16/32 and the protocol's UTF-16 default for Quiver queries, without changing the client's own settings or document synchronization. If a client sends incorrect incremental updates, Quiver cannot repair them.
-- Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. The optional alpha renderer uses an independent root-level sibling tracked by a separate process; a resize or invalidated native geometry can retire it for the current binding and fall back to binary. Very short transient restacking races and other compositors are not covered by the current CI. Linux PGTK/Wayland and Windows have highlighting fallback only.
+- Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. The optional alpha renderer uses an independent root-level sibling tracked by a separate process; a resize or invalidated native geometry can retire it for the current binding and fall back to binary. Very short transient restacking races and other compositors are not covered by the current CI. Windows has highlighting fallback only.
+- Native Wayland uses GTK 3 and a uniquely identified EmacsFixed widget. The renderer is validated on Weston with Emacs 30.1 and 31.1 at integer scales 1 and 2. Non-Wayland PGTK displays, child frames and ambiguous widget hierarchies are rejected; semantic mode falls back to highlights when native attachment fails. Other compositors, fractional scaling and non-fullscreen frame resizing remain to be validated.
 
 For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.
 
@@ -328,6 +336,8 @@ See the implementation for the renderer, controller, provider and native module 
 ## Linux renderer development
 
 The graphical renderer contract is in `quiver-renderer.el`; the existing NS adapter retains the same native module ABI. The Linux X11 adapter binds by native window ID, uses a separate checked XCB connection for the child, and can use a compositor-owned ARGB sibling through the optional C helper. See [Linux GUI development](docs/linux-development.md) for the isolated Docker desktop and graphical tests.
+
+The [Wayland/PGTK lab](docs/wayland-development.md) builds the installed native GTK renderer and runs graphical integration checks on Emacs 30 and 31.
 
 ## Package development
 

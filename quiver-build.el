@@ -38,12 +38,20 @@ When nil, the build script also respects the EMACS_INCLUDE environment variable.
       (user-error "Cannot find this Emacs executable: %s" file))
     file))
 
+(defun quiver-build--source (system features)
+  "Return the native source path for SYSTEM and compiled Emacs FEATURES."
+  (cond
+   ((eq system 'gnu/linux)
+    (if (member "PGTK" (split-string features))
+        "native/quiver-pgtk.c"
+      "native/quiver-x11.c"))
+   (t "native/quiver.m")))
+
 (defun quiver-build--script (directory)
   "Return the build script in DIRECTORY, checking the packaged source."
   (let ((script (expand-file-name "build.sh" directory))
         (source (expand-file-name
-                 (if (eq system-type 'gnu/linux) "native/quiver-x11.c"
-                   "native/quiver.m")
+                 (quiver-build--source system-type system-configuration-features)
                  directory)))
     (unless (and (file-readable-p script) (file-readable-p source))
       (user-error "Quiver build sources missing in %s; check your package recipe"
@@ -57,13 +65,14 @@ When nil, the build script also respects the EMACS_INCLUDE environment variable.
 ;;;###autoload
 (defun quiver-build-native ()
   "Build the optional platform-native renderer in a compilation buffer.
-On Linux also build the optional ARGB helper when its sources and libraries
-are available.  Use the running Emacs executable to select the module architecture and ABI.
+On Linux select PGTK or X11 according to the compiled Emacs features.
+For X11 also build the optional ARGB helper when available.  Use the
+running Emacs executable to select the module architecture and ABI.
 Run asynchronously, and never load the resulting binary automatically.
 Restart Emacs after a successful build if a previous module was loaded."
   (interactive)
   (unless (memq system-type '(darwin gnu/linux))
-    (user-error "Quiver native arrows currently require macOS NS or Linux X11"))
+    (user-error "Quiver native arrows require macOS NS or Linux X11/Wayland PGTK"))
   (unless (and (fboundp 'module-load) (bound-and-true-p module-file-suffix))
     (user-error "This Emacs lacks dynamic module support"))
   (let* ((default-directory quiver--directory)

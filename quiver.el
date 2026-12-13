@@ -4,7 +4,7 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; URL: https://github.com/vidjuheffex/quiver
 ;; Keywords: tools, languages
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "30.1"))
 
 ;; This file is part of Quiver.
@@ -25,8 +25,8 @@
 ;;; Commentary:
 ;; Quiver draws transient arrows from definitions to their references
 ;; using semantic information from Eglot, lsp-mode or Emacs's built-in
-;; Lisp scope analyzer.  Native graphical arrows use macOS NS or Linux
-;; X11; other builds use a highlighting-only fallback.
+;; Lisp scope analyzer.  Native graphical arrows use macOS NS, Linux X11,
+;; or Linux Wayland/PGTK; other builds use a highlighting-only fallback.
 ;;
 ;; Enable the corresponding provider in its mode hook, or invoke one of
 ;; the provider enable commands in an existing source buffer.  The native

@@ -106,10 +106,16 @@ try:
     time.sleep(.35)
     assert_covered("restacked-cover")
 finally:
-    if cover is not None:
-        cover.destroy()
-    top.configure(x=original[0], y=original[1], stack_mode=X.Above)
-    dpy.sync()
-    wait_for(follows, "Helper did not follow restored frame")
-    dpy.close()
+    # Restore the test desktop even after an assertion, but do not replace
+    # the original failure with a second exception from a retired surface.
+    failed = sys.exc_info()[0] is not None
+    try:
+        if cover is not None:
+            cover.destroy()
+        top.configure(x=original[0], y=original[1], stack_mode=X.Above)
+        dpy.sync()
+        if not failed:
+            wait_for(follows, "Helper did not follow restored frame")
+    finally:
+        dpy.close()
 print("Actual Emacs frame: autonomous move/restack and occlusion passed")

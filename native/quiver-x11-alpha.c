@@ -292,14 +292,44 @@ static bool restack(const Snapshot *s, bool force)
     return true;
 }
 
+static bool valid_snapshot(Snapshot *s)
+{
+    return snapshot(s) && same_sizes(s, &state.snapshot) &&
+        safe_clip(s, &state.draw);
+}
+
 static bool track(void)
 {
     if (!state.surface) return true;
-    Snapshot s;
-    if (XGetSelectionOwner(state.dpy, state.cm_atom) != state.cm_owner ||
-        !snapshot(&s) || !same_sizes(&s, &state.snapshot) ||
-        !safe_clip(&s, &state.draw) || !restack(&s, false))
+    if (XGetSelectionOwner(state.dpy, state.cm_atom) != state.cm_owner) {
+        fprintf(stderr, "Quiver ARGB helper: compositor changed\n");
         return false;
+    }
+    Snapshot s;
+    if (!valid_snapshot(&s)) {
+        /* The window manager can move an ancestor between the individual
+           geometry queries. Relative offsets from a mixed snapshot can
+           look like a resize or a clip violation. Confirm the failure
+           with a coherent view of the X server before retiring.
+
+           The ordinary event path never grabs the server. This bounded
+           slow path makes only server-side queries; it does not wait on
+           another client, paint, damage windows or run the event loop. */
+        XGrabServer(state.dpy);
+        sync_ok(); /* Discard errors belonging to the failed observation. */
+        bool valid = XGetSelectionOwner(state.dpy, state.cm_atom) == state.cm_owner &&
+            valid_snapshot(&s);
+        XUngrabServer(state.dpy);
+        XFlush(state.dpy);
+        if (!valid) {
+            fprintf(stderr, "Quiver ARGB helper: owner geometry invalidated\n");
+            return false;
+        }
+    }
+    if (!restack(&s, false)) {
+        fprintf(stderr, "Quiver ARGB helper: restack failed\n");
+        return false;
+    }
     return true;
 }
 

@@ -7,6 +7,14 @@
   (should (equal (quiver-build--script quiver--directory)
                  (expand-file-name "build.sh" quiver--directory))))
 
+(ert-deftest quiver-build-selects-compiled-window-system ()
+  (should (equal "native/quiver-pgtk.c"
+                 (quiver-build--source 'gnu/linux "GTK3 PGTK MODULES")))
+  (should (equal "native/quiver-x11.c"
+                 (quiver-build--source 'gnu/linux "GTK3 X11 MODULES")))
+  (should (equal "native/quiver.m"
+                 (quiver-build--source 'darwin "NS MODULES"))))
+
 (ert-deftest quiver-build-rejects-missing-source ()
   (let ((directory (make-temp-file "quiver-missing-source-" t)))
     (unwind-protect

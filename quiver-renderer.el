@@ -40,6 +40,12 @@
 (declare-function quiver-x11-clear "quiver-x11-native" ())
 (declare-function quiver-x11-inspect "quiver-x11-native" ())
 
+(declare-function quiver-pgtk-bind "quiver-pgtk-native" (title))
+(declare-function quiver-pgtk-update "quiver-pgtk-native" (clip curves style flip-y))
+(declare-function quiver-pgtk-hide "quiver-pgtk-native" ())
+(declare-function quiver-pgtk-clear "quiver-pgtk-native" ())
+(declare-function quiver-pgtk-inspect "quiver-pgtk-native" ())
+
 (cl-defstruct (quiver--renderer (:constructor quiver--renderer-create))
   "Platform drawing operations, called on the Emacs main thread.
 LOAD (FRAME DIRECTORY) prepares a backend without replacing a session.
@@ -134,8 +140,53 @@ its original title.  The module keeps only a weak reference to the native view."
    :inspect (lambda () (quiver-x11-inspect)))
   "Linux X11 shaped Cairo surface adapter.")
 
+(defun quiver--pgtk-load (frame directory)
+  "Load the native Wayland module from DIRECTORY for graphical PGTK FRAME."
+  (unless (and (eq system-type 'gnu/linux)
+               (eq (window-system frame) 'pgtk)
+               (display-graphic-p frame)
+               (not (frame-parent frame)))
+    (user-error "Quiver PGTK requires an ordinary graphical Linux PGTK frame"))
+  (unless (featurep 'quiver-pgtk-native)
+    (unless (and (fboundp 'module-load) module-file-suffix)
+      (user-error "This Emacs lacks dynamic module support"))
+    (let ((file (expand-file-name (concat "quiver-pgtk" module-file-suffix)
+                                  directory)))
+      (unless (file-exists-p file)
+        (user-error "PGTK module not built: run M-x quiver-build-native"))
+      (module-load file)))
+  (unless (cl-every #'fboundp '(quiver-pgtk-bind quiver-pgtk-update
+                              quiver-pgtk-hide quiver-pgtk-clear quiver-pgtk-inspect))
+    (user-error "Old PGTK module loaded: rebuild and restart Emacs")))
+
+(defun quiver--pgtk-bind (frame)
+  "Attach to FRAME's uniquely identified GTK widget.
+The native module verifies the actual GDK Wayland display.  Restore the
+title even if the widget is missing, ambiguous or not on Wayland."
+  (when (frame-parent frame)
+    (user-error "Quiver PGTK does not support child frames"))
+  (let ((old-title (frame-parameter frame 'title))
+        (token (format "quiver-pgtk-%d-%d-%d" (emacs-pid)
+                       (random 1000000000) (random 1000000000))))
+    (unwind-protect
+        (progn
+          (set-frame-parameter frame 'title token)
+          (quiver-pgtk-bind token))
+      (when (frame-live-p frame)
+        (set-frame-parameter frame 'title old-title)))))
+
+(defconst quiver--pgtk-renderer
+  (quiver--renderer-create
+   :name 'pgtk :load #'quiver--pgtk-load :bind #'quiver--pgtk-bind
+   :update (lambda (&rest args) (apply #'quiver-pgtk-update args))
+   :hide (lambda () (quiver-pgtk-hide))
+   :clear (lambda () (quiver-pgtk-clear))
+   :inspect (lambda () (quiver-pgtk-inspect)))
+  "Native GTK draw-after adapter for Wayland.")
+
 (defvar quiver--renderers (list (cons 'ns quiver--ns-renderer)
-                              (cons 'x quiver--x11-renderer))
+                              (cons 'x quiver--x11-renderer)
+                              (cons 'pgtk quiver--pgtk-renderer))
   "Private mapping from window-system symbols to graphical renderers.
 Backends validate their platform and optional module when loaded.")
 

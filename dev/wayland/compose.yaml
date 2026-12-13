@@ -1,0 +1,15 @@
+services:
+  wayland:
+    image: quiver-wayland:30.1
+    build:
+      context: ../..
+      dockerfile: dev/wayland/Dockerfile
+    init: true
+    # Startup-only edits take effect without rebuilding the image.
+    entrypoint: ["bash", "/checkout/dev/wayland/start.sh"]
+    command: ["desktop"]
+    ports:
+      - "127.0.0.1:${QUIVER_WAYLAND_PORT:-6081}:6080"
+    volumes:
+      - ../..:/checkout:ro
+    shm_size: 256m

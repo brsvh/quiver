@@ -190,6 +190,9 @@
          (kill-emacs 0)))
     (error
      (quiver-test-x11-log "Native X11 smoke failed: %S" err)
+     (when-let* ((stderr (get-buffer " *Quiver ARGB stderr*")))
+       (quiver-test-x11-log "ARGB helper stderr: %s"
+                           (with-current-buffer stderr (buffer-string))))
      (ignore-errors (quiver-clear))
      (kill-emacs 1))))
 

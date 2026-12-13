@@ -31,7 +31,7 @@ make package-lint
 make melpa-smoke
 ```
 
-On macOS also run `make native-smoke` and the graphical demos. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md). The MELPA smoke
+On macOS also run `make native-smoke` and the graphical demos. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). The MELPA smoke
 test adapts only the recipe's fetch location to an isolated local Git clone
 of the committed checkout, and adds a temporary version tag to that clone.
 It builds and installs both a snapshot and release archive in fresh Emacs
