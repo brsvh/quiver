@@ -1,5 +1,5 @@
 EMACS ?= emacs
-.PHONY: all test byte-compile package-smoke package-lint melpa-smoke lsp-mode-test native-smoke ns-gui-smoke x11-smoke x11-native-smoke x11-alpha-helper x11-alpha-smoke x11-multi-smoke svg-probe demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
+.PHONY: all test byte-compile package-smoke package-lint melpa-smoke lsp-mode-test native-smoke ns-gui-smoke x11-smoke x11-native-smoke x11-alpha-helper x11-alpha-smoke x11-multi-smoke svg-probe demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo cross-file-demo clean
 all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
@@ -74,6 +74,10 @@ highlight-demo:
 # Open a real Python file; start any installed Python LSP server with M-x eglot.
 eglot-demo: all
 	"$(EMACS)" -Q -L . -l quiver-eglot.el --eval '(add-hook (quote eglot-managed-mode-hook) (function quiver-eglot-setup))' examples/demo.py
+
+# Real Eglot two-document graphical release check (Git and Python 3).
+cross-file-demo: all
+	"$(EMACS)" -Q -L . -l examples/quiver-cross-file-demo.el
 
 clean:
 	rm -f quiver-native.so quiver-native.dylib quiver-x11.so quiver-pgtk.so quiver-x11-alpha-helper quiver-win32-helper.exe *.elc

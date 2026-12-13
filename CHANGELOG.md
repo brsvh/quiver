@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.6.0
+
+### Connections across windows and files
+
+- Opt in with `(setq quiver-connection-scope 'frame)`. Connect visible
+  endpoints in ordinary windows of one top-level frame, including
+  different compatible open source files. Local placement and arrow
+  budgets retain priority; scrolling and resizing reuse semantic results.
+- Eglot and lsp-mode preserve Location, LocationLink and reference
+  identities and validate each destination's revision, URI, connection
+  and position encoding. Frame scope can request workspace references.
+  Existing cons-range providers remain compatible; qualified locations
+  are available through `quiver-document-snapshot` and
+  `make-quiver-location`.
+- No automatic file opening, spelling-based binding guesses, offscreen
+  endpoints, cross-OS-window curves or changes to the manual drawing API.
+  Unavailable or unverified destinations retain local highlight fallback.
+
+### Optional obstacle-aware routing
+
+- Set `quiver-routing` to `obstacle-aware` for bounded cubic alternatives
+  scored against sampled displayed glyphs, window edges, endpoints and
+  other paths. Adaptive remains the default, and classic is unchanged.
+- Deterministic budgets, measured-geometry route reuse, and diagnostics
+  for candidate evaluations, glyph probes and route-cache hits.
+- The integrated geometry fixtures reduced one blocked route from
+  112.5 to 64 logical pixels with zero remaining obstacle hits, and a
+  dense five-reference fixture from two crossings to zero. This is
+  best-effort sampled avoidance, not a guarantee of clear paths.
+  Initial dense optimization is more expensive than adaptive routing;
+  identical measured geometry avoids rescoring.
+
+### Independent top-level frames
+
+- Set `quiver-frame-scope` to `visible` to retain independent drawings
+  in visible ordinary frames on the selected graphical terminal while
+  Emacs has application focus. Window scope applies inside each frame.
+  Background combined-mode windows follow point, not hover.
+- Frame-local ownership, native clips and recovery, including the same
+  semantic binding displayed in different frames. One shared focus
+  observer preserves owners through asynchronous handoffs. Hidden or
+  deleted frames retire independently; confirmed application focus
+  loss retires automatic drawings and cached bindings can resume.
+- Minibuffer activity in visible-frame scope suspends the originating
+  frame and minibuffer host. Separate graphical terminals and text
+  terminals are not pooled. The selected-frame policy remains default.
+
+### Upgrading
+
+Emacs 30.1 remains the minimum version. Existing provider hooks,
+selected-frame/window defaults and NS/X11/PGTK native interfaces are
+unchanged from 0.5.x. Windows visible-frame mode requires the version 2
+helper; clear active arrows and run `M-x quiver-build-native`. The old
+version 1 helper remains usable with selected-frame scope. Native
+compilation is never automatic.
+
+### Validation and limits
+
+The integrated milestones passed [all 19 CI jobs](https://github.com/vidjuheffex/quiver/actions/runs/49168809717),
+including native split-spanning, obstacle-aware X11 drawing, independent
+top-level frame lifecycle on Linux and Windows, physical input, real
+Windows 100/125/150% scaling, the existing live DPI probes, ERT,
+real lsp-mode cross-file transport and source-only archive installation.
+Package-lint reported zero errors and warnings. Graphical macOS remains
+a desktop maintainer check; see [release validation](docs/releasing.md).
+
+Picom 12.5 XRender incremental-damage spanning can corrupt final
+scrollbar composition while both native source buffers are correct.
+XRender full repaint and GLX incremental paths retain strict pixel
+coverage. See the [X11 lab](docs/linux-development.md) for reproduction
+and workaround. Simultaneous multi-frame mixed-monitor moves, every
+physical desktop configuration and cross-frame arrows are outside the
+validated feature set.
+
 ## 0.5.0
 
 ### Multiple visible windows

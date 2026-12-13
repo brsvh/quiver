@@ -4,7 +4,7 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; URL: https://github.com/vidjuheffex/quiver
 ;; Keywords: tools, languages
-;; Version: 0.5.0
+;; Version: 0.6.0
 ;; Package-Requires: ((emacs "30.1"))
 
 ;; This file is part of Quiver.

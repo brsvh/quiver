@@ -34,11 +34,11 @@
   "Choose where automatic semantic arrows may connect.
 The default, `window', confines endpoints to the activation window.
 With `frame', resolve endpoints in visible ordinary windows in the
-activation window's frame, including compatible open source documents.  This is independent of
-`quiver-window-scope', which chooses which windows activate bindings.
-When several controllers describe the same definition in one document
-snapshot, prefer the selected window, then frame window order, for
-native drawing.  Other controllers retain their local highlights.
+activation window's frame, including compatible open source documents.
+This is independent of `quiver-window-scope', which chooses activation.
+When several controllers in a frame describe the same qualified
+binding, prefer that frame's selected window, then frame window order.
+Other controllers retain their local highlights.
 Never open files or connect across top-level frames.
 Set globally.  Manual `quiver-draw' remains window-local."
   :type '(choice (const :tag "Within one window" window)
