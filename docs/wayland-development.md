@@ -71,10 +71,11 @@ uses the same native drawing code, and the graphical test additionally
 checks lazy module loading, the default registry and semantic auto mode.
 The additional compositor matrix runs the same installed renderer checks
 under standalone Mutter (GNOME's compositor) and KWin (KDE's compositor)
-with Debian's Emacs 30.1 PGTK and one unscaled output. Their results are
-tracked in CI; this is not yet a claim of full GNOME Shell or Plasma
-desktop compatibility. Ordinary non-fullscreen frame resizing, broader
-focus transitions and fractional scaling remain to be validated.
+with Debian's Emacs 30.1 PGTK and one unscaled output. Both pass the
+full graphical suite. Additional CI jobs validate KWin at 150% and a
+live Mutter 1x/2x monitor transition. This does not establish full
+GNOME Shell or Plasma desktop compatibility. Ordinary non-fullscreen
+frame resizing and broader focus transitions remain to be validated.
 Child frames and ambiguous GTK widget hierarchies are deliberately rejected.
 No compiler runs automatically during installation or activation.
 
@@ -168,9 +169,20 @@ docker build --target lab-mutter -f dev/wayland/Dockerfile -t quiver-wayland:mut
 docker run --init --rm -v "$PWD:/checkout:ro" quiver-wayland:mutter mixed
 ```
 
-These new cases require CI validation. Mixed fractional scales on two
-monitors, physical GPU/display hardware and non-fullscreen frame moves
-are not covered by this initial matrix.
+Both scaling cases passed CI. Mixed fractional scales on two monitors,
+physical GPU/display hardware and non-fullscreen frame moves are not
+covered by this matrix.
+
+## Native failure recovery
+
+The full PGTK smoke suite also detaches the real native widget binding
+during an active semantic session. It requires temporary fallback
+highlights, automatic reattachment and repaint, cleanup of temporary
+highlights, and preservation of the accepted result without another
+provider request. This passes on Weston with Emacs 30.1 and 31.1 at
+integer scales 1 and 2, Mutter at 1x, and KWin at 1x and 150%.
+The tests cover recoverable binding and operation errors, not crashes
+that terminate the Emacs process.
 
 ### Startup diagnostics
 

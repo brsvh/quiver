@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - Refresh native PGTK geometry when GTK's backing scale changes even if
   the Emacs window's logical dimensions do not. The session-scoped
@@ -12,6 +12,16 @@
   without an additional provider query.
 - Nested Wayland coverage includes Mutter and KWin, real KWin 150%
   output scaling and live Mutter mixed-DPI frame moves.
+- Real native binding-loss and recovery tests verify that highlights
+  remain available and arrows return without another semantic query.
+
+All fourteen CI jobs passed for the recovery implementation, including
+the existing macOS, X11, semantic-provider and packaging tests.
+Wayland coverage is based on nested software-rendered compositor
+sessions; full desktop shells, physical GPU/display hardware,
+non-fullscreen frame moves and combined fractional/integer monitor
+layouts remain outside the validated matrix. Recovery handles
+recoverable native operation errors, not process crashes.
 
 ## 0.3.0
 
