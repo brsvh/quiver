@@ -8,6 +8,28 @@ docker build -f dev/x11/Dockerfile -t quiver-x11-ci .
 printf '\n== %s ==\n' 'Run ERT in the Linux image'
 docker run --rm -v "$PWD:/checkout:ro" quiver-x11-ci make test
 
+printf '\n== %s ==\n' 'Verify native X11 spanning connections'
+for scenario in binary-picom alpha binary fallback; do
+  echo "::group::X11 spanning $scenario"
+  compositor=0
+  renderer=binary
+  expected=binary
+  case "$scenario" in
+    binary-picom) compositor=1 ;;
+    alpha) compositor=1; renderer=alpha; expected=alpha ;;
+    fallback) renderer=alpha ;;
+  esac
+  output="$RUNNER_TEMP/quiver-x11/span-$scenario"
+  mkdir -p "$output"
+  chmod 777 "$output"
+  docker run --init --rm -e QUIVER_COMPOSITOR="$compositor" \
+    -e QUIVER_MULTI_RENDERER="$renderer" -e QUIVER_PROBE_EXPECT="$expected" \
+    -e QUIVER_PROBE_OUTPUT=/output \
+    -v "$PWD:/checkout:ro" -v "$output:/output" \
+    quiver-x11-ci bash dev/x11/run-gui.sh bash dev/x11/run-span.sh
+  echo "::endgroup::"
+done
+
 printf '\n== %s ==\n' 'Exercise real X11 glyph geometry and renderer dispatch'
 docker run --init --rm -v "$PWD:/checkout:ro" quiver-x11-ci bash dev/x11/run-gui.sh make x11-smoke
 

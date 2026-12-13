@@ -480,6 +480,40 @@ static bool draw_surface(const Draw *d)
         return false;
     Pixmap pixmap=rasterize(d);
     if (!pixmap) return false;
+    /* Replacing a mapped root sibling on every paint causes unnecessary
+       compositor pixmap/stacking invalidation. In particular, shrinking
+       a spanning clip under Picom/XRender can blacken an exposed native
+       scrollbar even when the new arrow pixels are correct.
+
+       Keep the existing surface and empty input shape for a live update.
+       Change its background before resizing, clear only our own drawable,
+       and notify damage over the old and new bounds after the update.
+       Hiding, retiring and connection loss still destroy the surface. */
+    if (state.surface && state.surface_mapped) {
+        Box old = surface_box(&state.snapshot);
+        Window owner = s.chain[s.count-1].id;
+        XSetWindowBackgroundPixmap(state.dpy, state.surface, pixmap);
+        XFreePixmap(state.dpy, pixmap);
+        if (s.chain[0].x+d->x != old.x ||
+            s.chain[0].y+d->y != old.y ||
+            d->width != old.width || d->height != old.height)
+            XMoveResizeWindow(state.dpy, state.surface,
+                              s.chain[0].x+d->x, s.chain[0].y+d->y,
+                              d->width, d->height);
+        if (owner != state.snapshot.chain[state.snapshot.count-1].id)
+            XChangeProperty(state.dpy, state.surface, state.group_atom,
+                            XA_WINDOW, 32, PropModeReplace,
+                            (unsigned char *)&owner, 1);
+        XClearWindow(state.dpy, state.surface);
+        if (!sync_ok()) return false;
+        state.draw=*d;
+        state.snapshot=s;
+        if (!restack(&s,false)) return false;
+        damage_transition(old, surface_box(&s));
+        printf("drawn %lu %lu %d %d\n",d->serial,state.surface,s.chain[0].x,s.chain[0].y);
+        fflush(stdout);
+        return true;
+    }
     destroy_surface();
     state.draw=*d;
     XSetWindowAttributes attrs={
