@@ -181,8 +181,9 @@ and follow the prompts to inspect independent splits.
 
 ## Configuration
 
-- `quiver-backend`: `auto` (native where available, otherwise highlights) or `highlight`. Auto mode keeps highlights if native attachment or a later update fails, and retries a supported graphical backend with exponential backoff (0.5–15 seconds) while the same binding remains selected. Recovery reuses the accepted semantic result without contacting the language server; it never compiles a module or replaces a manual drawing. Highlight-only and unsupported window systems do not retry.
+- `quiver-backend`: `auto` (native where available, otherwise highlights) or `highlight`. Auto mode keeps highlights if native attachment or a later update fails, and retries a supported graphical backend with exponential backoff (0.5–15 seconds) while the same binding remains eligible in its window. Recovery reuses the accepted semantic result without contacting the language server; it never compiles a module or replaces a manual drawing. Highlight-only and unsupported window systems do not retry.
 - `quiver-activation`: `point` (default), `hover`, or `both`.
+- `quiver-window-scope`: `selected` (default), or `visible` for simultaneous independent annotations in the selected frame.
 - `quiver-idle-delay`: 0.2 seconds by default for uncached point bindings.
 - `quiver-hover-delay`: 0.15 seconds of stable pointer hits before an uncached hover request.
 - `quiver-hover-poll-interval`: 0.1 seconds between passive pointer samples (minimum 0.05).
@@ -217,10 +218,11 @@ The pointer is remapped on each sample so scrolling and redisplay
 can change the target even if the mouse has not moved. In combined mode
 a scroll command returns authority to point, just like other commands.
 
-The first version intentionally targets the selected ordinary window
-only. Polling is opt-in, stops on focus loss or when leaving a managed
-GUI buffer, and skips active mouse tracking. There are no mouse key
-bindings or changes to `track-mouse`. Text terminals fall back to point.
+Hover intentionally targets the selected ordinary window only, even
+with visible-window scope. Polling is opt-in, stops on focus loss or
+when leaving a managed GUI buffer, and skips active mouse tracking.
+There are no mouse key bindings or changes to `track-mouse`.
+Text terminals fall back to point.
 
 Try `make demo`, set `quiver-activation` to `both` with `M-:`, and
 move the mouse between the nested bindings without moving point.
@@ -228,6 +230,32 @@ Also test whitespace, window edges, scrolling, dragging to select text,
 and returning to keyboard input. Batch tests exercise synthetic hits,
 ownership handoff, timer cleanup and late-response rejection; real GUI
 hit testing and mouse interaction must still be verified on a desktop.
+
+### Multiple visible windows
+
+Opt in globally:
+
+```elisp
+(setq quiver-window-scope 'visible
+      quiver-activation 'both)
+```
+
+Each ordinary split displaying a managed buffer in the selected, focused
+frame follows its own editing point, including independent points in two
+views of the same buffer. With `both`, only the selected split switches
+to hover; with `hover` alone, unselected graphical splits receive no
+annotation. A failed native drawing falls back to highlights and retries
+only in its own window, without replacing siblings or querying the
+provider again. Focus loss and minibuffer activation suspend all
+automatic annotations in the frame. Other frames and cross-window
+arrow paths are outside this scope.
+
+The default `selected` policy is unchanged. A manual `quiver-draw` still
+replaces all native drawings and takes precedence while it exists.
+Automatic annotations use highlights during manual drawing and may
+resume their native surfaces on the next observation after it clears.
+Disable semantic mode for a persistent clear, or use `quiver-refresh`
+to discard cached results and requery all eligible visible buffers.
 
 ### Arrow appearance
 
@@ -331,7 +359,7 @@ Use actual half-open buffer positions. Interactive commands `quiver-mark-source`
 (quiver-mode 1)
 ```
 
-A provider receives a `quiver-query` containing the buffer, selected window, point, modification tick and provider identity, plus cache-context metadata. It calls `deliver` once with a `quiver-result` or nil. All ranges are half-open integer Emacs buffer positions in the query buffer. A definition is optional; references without a local definition are highlighted. The queried point must be within a reported range. A synchronous provider returns nil after delivering; an asynchronous provider can return a zero-argument cancellation function and deliver later on the Emacs main thread. Results are rejected after edits, relevant context changes, cancellation or mode disable. Providers must not modify the buffer. Providers can set the buffer-local `quiver-provider-context-function` to return a cheap, stable, eq-comparable connection or revision token. Set `:uncacheable t` in a `quiver-result` for partial or transient results that should not be reused.
+A provider receives a `quiver-query` containing the buffer, owning window, that window's point or hover position, modification tick and provider identity, plus cache-context metadata. It calls `deliver` once with a `quiver-result` or nil. All ranges are half-open integer Emacs buffer positions in the query buffer. A definition is optional; references without a local definition are highlighted. The queried point must be within a reported range. A synchronous provider returns nil after delivering; an asynchronous provider can return a zero-argument cancellation function and deliver later on the Emacs main thread. Results are rejected after edits, relevant context changes, cancellation or mode disable. Providers must not modify the buffer. Providers can set the buffer-local `quiver-provider-context-function` to return a cheap, stable, eq-comparable connection or revision token. Set `:uncacheable t` in a `quiver-result` for partial or transient results that should not be reused.
 
 Both LSP adapters share `quiver-lsp.el`: capability-based request selection, reference fallback parameters, plist/hash-table response normalization, range round-trip validation, local/ambiguous definition filtering, asynchronous collection, stale-result rejection and deferred delivery. Client adapters handle connection identity, pending edits, negotiated coordinate conversion and transport. They reuse the existing client session. Eglot uses logical cancellation; lsp-mode additionally cancels outstanding transport requests by unique token and enforces per-request timeouts. Client-private helpers are isolated in their respective adapters. Future client releases may require compatibility updates. `make lsp-mode-test` exercises the real lsp-mode client over stdio with a deterministic Python 3 fixture; install lsp-mode separately to run it.
 
@@ -339,7 +367,7 @@ Both LSP adapters share `quiver-lsp.el`: capability-based request selection, ref
 
 Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Wayland/PGTK. The macOS renderer, semantic demos, Python/Eglot integration and Emacs 31 Lisp provider have been exercised in a desktop Emacs session. The ERT suite includes real Lisp scope tests (skipped without elisp-scope), plus a real lsp-mode stdio integration test. See GitHub Actions for current automated test and build results.
 
-- One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
+- Automatic annotations are limited to the selected frame, with selected-window scope by default and opt-in visible-window scope. Each arrow stays in one window and document; no cross-window or cross-file arrows. Automatic annotations clear on known graphical focus loss or minibuffer activation. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
 - On macOS, each drawing owns its own clipped CoreAnimation layer tree and weak view reference. Initial binding uses temporary frame-title matching. X11 binds by the inner window ID.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.

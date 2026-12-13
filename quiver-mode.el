@@ -120,8 +120,8 @@ can use it to identify a connection or a semantic revision.")
   native-ready retry-timer retry-delay)
 
 ;; Each controller owns the query, timers, highlights and eventual native
-;; session of one window.  The target policy still admits only the selected
-;; window until the native renderer lifecycle supports simultaneous surfaces.
+;; session of one window.  Window scope is independent of provider identity
+;; and the buffer-local document cache.
 (defvar quiver--controllers nil
   "Alist of live window identities and their semantic controllers.")
 (defvar quiver--managed-buffers nil)
@@ -263,11 +263,11 @@ This never moves point, selects a window, or installs mouse bindings."
   (quiver--observe))
 
 (defun quiver--annotation-windows ()
-  "Return windows eligible under the current semantic target policy.
-Keep the selected-window policy until native sessions can coexist."
-  (let ((window (selected-window)))
-    (when (quiver--semantic-window-p window)
-      (list window))))
+  "Return eligible ordinary windows in the selected frame, selected first."
+  (when (quiver--semantic-window-p (selected-window))
+    (if (eq quiver-window-scope 'visible)
+        (window-list (selected-frame) 'never (selected-window))
+      (list (selected-window)))))
 
 (defun quiver--controller-for-window (&optional window)
   "Return WINDOW's controller, defaulting to the selected window."
@@ -283,8 +283,7 @@ Keep the selected-window policy until native sessions can coexist."
   "Capture WINDOW's eligible document and activation state.
 Default to the selected window; never select a window to inspect it."
   (let ((window (or window (selected-window))))
-    (when (and (window-live-p window)
-               (memq window (quiver--annotation-windows)))
+    (when (quiver--semantic-window-p window)
       (with-current-buffer (window-buffer window)
         (when (and quiver-mode (functionp quiver-provider-function))
           (condition-case err
@@ -496,14 +495,34 @@ do not start a recovery timer."
   (let* ((query (quiver--controller-query state))
          (window (quiver-query-window query)))
     (and (window-live-p window)
-         ;; Native backends still own a single active surface.
-         (eq window (selected-window))
+         (quiver--semantic-window-p window)
          (with-current-buffer (quiver-query-buffer query)
            (and (eq quiver-backend 'auto)
                 (let ((frame (window-frame window)))
                   (and (display-graphic-p frame)
                        (not (frame-parent frame))
                        (quiver--renderer-for-system (window-system frame)))))))))
+
+(defun quiver--native-slot-available-p (state)
+  "Whether STATE can attach without displacing another drawing.
+A manual drawing takes precedence over automatic native rendering.
+Independent automatic siblings may coexist; legacy singleton renderers
+remain exclusive.  This check never loads a native module."
+  (let* ((window (quiver-query-window (quiver--controller-query state)))
+         (descriptor (and (window-live-p window)
+                          (quiver--renderer-for-system
+                           (window-system (window-frame window))))))
+    (and (window-live-p window)
+         (not (quiver--session-for-window window))
+         (or (null quiver--sessions)
+             (and descriptor
+                  (quiver--renderer-instantiate descriptor)
+                  (cl-every
+                   (lambda (entry)
+                     (let ((session (cdr entry)))
+                       (and (quiver--session-automatic session)
+                            (quiver--session-independent session))))
+                   quiver--sessions))))))
 
 (defun quiver--cancel-native-retry (state)
   "Cancel STATE's one-shot renderer retry timer."
@@ -514,7 +533,7 @@ do not start a recovery timer."
 (defun quiver--schedule-native-retry (state)
   "Retry STATE with bounded exponential backoff and no provider request."
   (when (and (quiver--controller-owned-p state)
-             (null quiver--sessions)
+             (quiver--native-slot-available-p state)
              (quiver--native-retryable-p state)
              (not (timerp (quiver--controller-retry-timer state))))
     (let ((delay (min 15.0 (* 2 (or (quiver--controller-retry-delay state) .25)))))
@@ -554,16 +573,22 @@ A retired controller or session must never clear a newer surface."
          (definition (quiver-result-definition result))
          (references (quiver-result-references result)))
     (with-current-buffer (quiver-query-buffer query)
-      (when (and (eq (quiver-query-window query) (selected-window))
-                 (eq quiver-backend 'auto) definition references)
+      (when (and (quiver--controller-owned-p state)
+                 (not (quiver--controller-renderer state))
+                 (quiver--native-slot-available-p state)
+                 (eq quiver-backend 'auto) definition references
+                 (quiver--binding-current-p state))
         (condition-case err
             (let ((session (quiver--draw-session (quiver-query-window query)
                                                  definition references)))
-              (setf (quiver--session-selected-only session) t
-                    (quiver--session-status-function session)
-                    (lambda (owner failure)
-                      (quiver--native-status state owner failure))
-                    (quiver--controller-renderer state) session))
+              (if (and (quiver--session-owned-p session)
+                       (quiver--binding-current-p state))
+                  (setf (quiver--session-automatic session) t
+                        (quiver--session-status-function session)
+                        (lambda (owner failure)
+                          (quiver--native-status state owner failure))
+                        (quiver--controller-renderer state) session)
+                (quiver--clear-session session)))
           (error
            (setf (quiver--controller-render-error state) err)
            (quiver--schedule-native-retry state)))))))
@@ -573,9 +598,43 @@ A retired controller or session must never clear a newer surface."
 Do not replace a manual drawing or another controller's native session."
   (quiver--cancel-native-retry state)
   (when (and (quiver--binding-current-p state)
-             (null quiver--sessions)
+             (quiver--native-slot-available-p state)
              (quiver--native-retryable-p state))
     (quiver--try-native state)))
+
+(defun quiver--reconcile-native (state)
+  "Reconcile STATE's drawing with the current backend and slot ownership.
+Manual replacement or explicit clear can retire a drawing independently
+of its accepted semantic result.  Restore highlights until a new drawing
+is ready; retry without contacting the provider when its slot is free."
+  (when-let* ((result (quiver--controller-result state)))
+    (let* ((query (quiver--controller-query state))
+           (session (quiver--controller-renderer state)))
+      (with-current-buffer (quiver-query-buffer query)
+        (when (and session
+                   (or (not (quiver--session-owned-p session))
+                       (not (eq quiver-backend 'auto))))
+          (quiver--clear-session session)
+          (setf (quiver--controller-renderer state) nil
+                (quiver--controller-native-ready state) nil
+                (quiver--controller-render-error state) nil
+                (quiver--controller-retry-delay state) nil)
+          (quiver--cancel-native-retry state))
+        (cond
+         ((not (eq quiver-backend 'auto))
+          (quiver--cancel-native-retry state)
+          (setf (quiver--controller-render-error state) nil
+                (quiver--controller-retry-delay state) nil))
+         ((and (quiver-result-definition result)
+               (quiver-result-references result)
+               (not (quiver--controller-renderer state))
+               (not (timerp (quiver--controller-retry-timer state)))
+               (quiver--native-slot-available-p state))
+          (if (quiver--controller-render-error state)
+              (quiver--schedule-native-retry state)
+            (quiver--try-native state))))
+        (when (quiver--controller-owned-p state)
+          (quiver--sync-highlights state))))))
 
 (defun quiver--annotate (state _result)
   "Display the accepted binding in STATE, with immediate highlight fallback."
@@ -663,7 +722,8 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
                                (quiver--controller-query state)) queries))))
          (not (quiver--controller-matches-query-p state query)))))
     (dolist (entry queries)
-      (unless (quiver--controller-for-window (car entry))
+      (if-let* ((state (quiver--controller-for-window (car entry))))
+          (quiver--reconcile-native state)
         ;; Cancellation may have invoked a provider callback or changed
         ;; window state.  Revalidate before installing a replacement.
         (when-let* ((query (quiver--snapshot (car entry))))
@@ -756,11 +816,12 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
     (quiver--unregister)))
 
 (defun quiver-refresh ()
-  "Discard cached semantics and request a fresh result."
+  "Discard cached semantics and request fresh results for current scope."
   (interactive)
-  (quiver--cache-clear)
-  (when-let* ((query (quiver--snapshot)))
-    (with-current-buffer (quiver-query-buffer query)
+  (dolist (buffer (delete-dups
+                   (cons (current-buffer)
+                         (mapcar #'window-buffer (quiver--annotation-windows)))))
+    (with-current-buffer buffer
       (quiver--cache-clear)))
   (quiver--dispose)
   (quiver--observe))
@@ -794,8 +855,8 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
                          (quiver--controller-render-error state)))))
     (setq info
           (concat info
-                  (format " | activation: %S | input: %S"
-                          quiver-activation
+                  (format " | scope: %S | activation: %S | input: %S"
+                          quiver-window-scope quiver-activation
                           (and state (quiver-query-activation
                                       (quiver--controller-query state))))))
     (message "%s" info)

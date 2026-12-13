@@ -126,3 +126,20 @@ macOS CI uses headless Emacs; the new `make ns-gui-smoke` is an interactive
 real-NS test and must be run on a graphical Mac to verify actual pixels and
 input. No claim of automated graphical validation is made. Rebuild and
 restart Emacs for the new private ABI.
+
+### Public activation policy
+
+`quiver-window-scope` defaults to `selected`; set it globally to `visible`
+to follow independent points in all managed ordinary windows of the
+selected focused frame. GUI hover remains selected-window-only, and
+combined mode follows point in the other windows. Automatic native
+sessions obey the scope, while manual sessions remain pinned. A manual
+`quiver-draw` replaces existing native surfaces and reserves the native
+renderer until cleared; automatic controllers retain their accepted
+results and highlight fallback, resuming without provider requests.
+Native retry admission now checks the target slot and independence of
+other automatic sessions rather than requiring an empty registry.
+Changing scope, focus or minibuffer state retires only ineligible
+controllers. `quiver-refresh` clears caches for the eligible window
+scope. Unit tests exercise the public policy and independent recovery;
+full native semantic integration and release validation follow.

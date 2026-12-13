@@ -615,7 +615,7 @@
          (quiver-pgtk-test-next 'semantic-drawn))
         ('semantic-drawn
          (quiver-pgtk-test-assert-drawn quiver-pgtk-test-left)
-         (unless (and (quiver--session-selected-only (quiver--current-session))
+         (unless (and (quiver--session-automatic (quiver--current-session))
                       (quiver--controller-for-window)
                       (eq (quiver--controller-renderer (quiver--controller-for-window)) (quiver--current-session)))
            (error "Semantic auto backend did not own the native drawing"))

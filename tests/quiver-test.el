@@ -246,7 +246,7 @@
         (cl-letf (((symbol-function 'quiver--hide-surface)
                    (lambda (&optional _) (cl-incf hidden))))
           (should (quiver--session-ready-p (quiver--current-session)))
-          (setf (quiver--session-selected-only (quiver--current-session)) t)
+          (setf (quiver--session-automatic (quiver--current-session)) t)
           (should-not (quiver--session-ready-p (quiver--current-session)))
           (should (= hidden 1))
           (should (quiver--current-session)))))))

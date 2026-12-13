@@ -104,7 +104,7 @@ Lanes compress when the window has insufficient room."
   start end)
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
-  window buffer source targets renderer selected-only calibration last-geometry last-error
+  window buffer source targets renderer automatic calibration last-geometry last-error
   geometry-key geometry-timer status-function timer refreshing independent)
 
 (defvar quiver--sessions nil
@@ -455,10 +455,24 @@ An unknown focus state is not evidence of focus loss."
            (and (eq (frame-visible-p frame) t)
                 (frame-focus-state frame)))))
 
+(defcustom quiver-window-scope 'selected
+  "Choose which windows receive automatic semantic annotations.
+The default, selected, follows only the selected ordinary window.
+The visible choice follows each managed ordinary window in the selected
+frame, using its own point.  GUI hover remains selected-window-only.
+Both choices suspend automatic annotations during minibuffer activation
+or known graphical focus loss.  Manual drawings are unaffected.
+This is a frame-wide policy; set it globally."
+  :type '(choice (const :tag "Selected window" selected)
+                 (const :tag "Visible windows in selected frame" visible))
+  :group 'quiver)
+
 (defun quiver--semantic-window-p (window)
-  "Whether WINDOW is the current automatic annotation target."
+  "Whether WINDOW is eligible for automatic annotations under current scope."
   (and (window-live-p window)
-       (eq window (selected-window))
+       (eq (window-frame window) (selected-frame))
+       (or (eq quiver-window-scope 'visible)
+           (eq window (selected-window)))
        (not (window-minibuffer-p window))
        (not (active-minibuffer-window))
        (quiver--frame-active-p (window-frame window))))
@@ -466,7 +480,7 @@ An unknown focus state is not evidence of focus loss."
 (defun quiver--session-ready-p (session)
   "Check SESSION before drawing, hiding or releasing it if necessary.
 Manual sessions remain pinned to their window even when another split is
-selected.  Automatic sessions must still own the current semantic window."
+selected.  Automatic sessions must still belong to the current scope."
   (when (quiver--session-owned-p session)
     (cond
      ((not (quiver--window-valid-p session))
@@ -474,7 +488,7 @@ selected.  Automatic sessions must still own the current semantic window."
       nil)
      ((or (not (eq (frame-visible-p
                     (window-frame (quiver--session-window session))) t))
-          (and (quiver--session-selected-only session)
+          (and (quiver--session-automatic session)
                (not (quiver--semantic-window-p
                      (quiver--session-window session)))))
       (quiver--hide-surface session)
