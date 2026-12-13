@@ -31,7 +31,7 @@ try {
     & cmd.exe /d /c $batch
     if ($LASTEXITCODE -ne 0) { throw "Win32 build failed: $LASTEXITCODE" }
     $version = & $env:QUIVER_EXE --version
-    if ($LASTEXITCODE -ne 0 -or $version -ne 'quiver-win32 1') {
+    if ($LASTEXITCODE -ne 0 -or $version -ne 'quiver-win32 2') {
         throw 'Built executable failed its protocol version check'
     }
     $destination = Join-Path $root 'quiver-win32-helper.exe'

@@ -172,3 +172,20 @@ automatic recovery across the same transition in the installed
 semantic controller is not yet independently tested. Physical
 mixed-monitor moves, other Windows/Emacs GUI versions and native
 ARM64 also remain unverified.
+
+
+### Independent top-level frames
+
+The installed helper's version 2 protocol distinguishes ordinary foreground
+HWND drawings from the opt-in automatic application-focus policy. In
+visible frame scope it permits a background owner's raster only while the
+foreground HWND belongs to the same Emacs process. The owned, nonactivating
+popup stays in its actual owner's stacking group rather than being raised
+over another frame. The original direct probe and manual/default
+selected-frame rendering retain the foreground-HWND guard.
+
+A `presented` notification reports autonomous visibility and position
+changes for the current acknowledged raster, independently of Lisp
+redisplay. Old generation notifications cannot change a replacement
+drawing. Version 1 helpers still work in window-local/selected-frame mode;
+rebuild with `M-x quiver-build-native` to enable visible frame scope.

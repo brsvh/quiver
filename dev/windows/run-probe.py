@@ -1098,5 +1098,97 @@ def main(emacs, helper, out):
                 editor.wait(timeout=8)
 
 
+def independent_frames(emacs, helper, out):
+    """Check real owned HWNDs and actual external focus during the frame smoke."""
+    root = out / "frames"
+    root.mkdir(exist_ok=True)
+    env = dict(os.environ, QUIVER_PROBE_OUTPUT=str(root))
+    report = root / "frame-smoke.log"
+    with (root / "emacs.log").open("wb") as log:
+        editor = subprocess.Popen(
+            [str(emacs), "-Q", "-L", ".", "-l", "tests/quiver-frame-smoke.el"],
+            env=env, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        occluder = None
+        try:
+            def checkpoint():
+                if editor.poll() is not None:
+                    raise AssertionError("Emacs exited before native frame checkpoint")
+                return json.loads((root / "frame-native-ready.json").read_text())
+
+            records = wait_for(checkpoint, "Native frame checkpoint did not arrive", 75)
+            assert len(records) == 2, "Expected two independent frame records"
+            owners = [r["owner"] for r in records]
+            overlays = [r["overlay"] for r in records]
+            assert len(set(owners)) == len(set(overlays)) == 2
+
+            def owned_group(record):
+                owner, overlay = record["owner"], record["overlay"]
+                if not user.IsWindowVisible(overlay):
+                    return False
+                assert user.GetWindow(overlay, 4) == owner, "Wrong native popup owner"
+                assert not user.GetWindowLongW(overlay, -20) & 0x8, "Popup is topmost"
+                above = user.GetWindow(owner, 3)  # GW_HWNDPREV
+                for _ in range(256):
+                    if above == overlay:
+                        return True
+                    if not above or user.GetWindow(above, 4) != owner:
+                        return False
+                    above = user.GetWindow(above, 3)
+                return False
+
+            wait_for(lambda: all(owned_group(r) for r in records),
+                     "Visible frame overlays not in their native owner groups", 5)
+            foreground = user.GetForegroundWindow()
+            assert foreground in owners, "Neither fixture frame is foreground"
+            for record in records:
+                geom = dict(hwnd=record["owner"], clip=record["clip"])
+                assert window_rect(record["overlay"]) == clip_rect(geom), (
+                    "Native overlay does not match its own frame clip"
+                )
+            print("Win32 real foreground and background HWNDs, clips and stacking verified",
+                  flush=True)
+
+            left, top, right, bottom = physical_client(foreground)
+            bounds = (left+10, top+10, min(left+190, right), min(top+100, bottom))
+            occluder, cover = open_occluder(helper, bounds, root)
+            user.SetForegroundWindow(cover)
+            if user.GetForegroundWindow() != cover:
+                mouse_click(bounds[0]+20, bounds[1]+20)
+            wait_for(lambda: user.GetForegroundWindow() == cover,
+                     "Could not focus independent Win32 client")
+            wait_for(lambda: all(not user.IsWindowVisible(hwnd) for hwnd in overlays),
+                     "External client retained an Emacs overlay")
+            wait_for(lambda: (root / "frame-focus-lost.txt").read_text().strip() == "retired",
+                     "External focus loss did not retire semantic owners")
+            wait_for(lambda: all(not user.IsWindow(hwnd) for hwnd in overlays),
+                     "Retired frame overlays were not destroyed")
+            print("Win32 external focus retired both independent native owners", flush=True)
+
+            user.SetForegroundWindow(foreground)
+            if user.GetForegroundWindow() != foreground:
+                x, y, right, bottom = window_rect(foreground)
+                mouse_click((x+right)//2, y+12)
+            wait_for(lambda: user.GetForegroundWindow() == foreground,
+                     "Could not restore frame focus")
+            occluder.terminate()
+            occluder.wait(timeout=8)
+            occluder = None
+            assert editor.wait(timeout=35) == 0, "Native frame smoke failed"
+            assert (root / "frame-smoke-passed.txt").read_text().strip() == "passed"
+        finally:
+            if occluder is not None and occluder.poll() is None:
+                occluder.terminate()
+                occluder.wait(timeout=8)
+            if editor.poll() is None:
+                editor.terminate()
+                editor.wait(timeout=8)
+            if report.exists():
+                print(report.read_text(encoding="utf-8"), flush=True)
+
+
 if __name__ == "__main__":
-    main(*(Path(x).resolve() for x in sys.argv[1:]))
+    emacs, helper, output = (Path(x).resolve() for x in sys.argv[1:])
+    main(emacs, helper, output)
+    independent_frames(emacs, helper, output)

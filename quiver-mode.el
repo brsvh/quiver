@@ -225,6 +225,12 @@ are interpreted by Emacs's own hit tester, not manual arithmetic."
              window (posn-at-x-y (cadr sample) (cddr sample) frame)))
         (error nil)))))
 
+(defun quiver--pointer-window-p (window)
+  "Whether WINDOW may own the one passive GUI pointer sampler."
+  (and (eq window (selected-window))
+       (or (not (quiver--multi-frame-p))
+           (quiver--frame-active-p (window-frame window)))))
+
 (defun quiver--input-target (window)
   "Return (ACTIVATION . POSITION) for the given ordinary WINDOW.
 Mouse coordinates are sampled again when validating an async response.
@@ -234,7 +240,7 @@ This never moves point, selects a window, or installs mouse bindings."
     (cons 'point (window-point window)))
    ;; Pointer ownership remains selected-window-only.  Do not mutate
    ;; shared hover state while examining another window's editing point.
-   ((not (eq window (selected-window)))
+   ((not (quiver--pointer-window-p window))
     (when (eq quiver-activation 'both)
       (cons 'point (window-point window))))
    ;; Do not compete with mouse drags or another package's tracking loop.
@@ -266,6 +272,7 @@ This never moves point, selects a window, or installs mouse bindings."
         (interval (max 0.05 quiver-hover-poll-interval)))
     (if (and quiver--managed-buffers
              (quiver--semantic-window-p window)
+             (quiver--pointer-window-p window)
              (with-current-buffer (window-buffer window)
                (and quiver-mode (functionp quiver-provider-function)
                     (quiver--hover-enabled-p window))))
@@ -284,12 +291,19 @@ This never moves point, selects a window, or installs mouse bindings."
     (quiver--hover-reset-input))
   (quiver--observe))
 
+(defun quiver--frame-annotation-windows (frame)
+  "Return ordinary windows in FRAME under the current window scope.
+Use FRAME's own selection, without selecting it."
+  (let ((window (frame-selected-window frame)))
+    (when (and (window-live-p window) (not (window-minibuffer-p window)))
+      (if (eq quiver-window-scope 'visible)
+          (window-list frame 'never window)
+        (list window)))))
+
 (defun quiver--annotation-windows ()
-  "Return eligible ordinary windows in the selected frame, selected first."
-  (when (quiver--semantic-window-p (selected-window))
-    (if (eq quiver-window-scope 'visible)
-        (window-list (selected-frame) 'never (selected-window))
-      (list (selected-window)))))
+  "Return admitted ordinary windows, each frame's selected window first."
+  (cl-loop for frame in (quiver--admitted-frames)
+           append (quiver--frame-annotation-windows frame)))
 
 (defun quiver--controller-for-window (&optional window)
   "Return WINDOW's controller, defaulting to the selected window."
@@ -658,7 +672,7 @@ Window order is selected-first.  Only a still-current accepted result
 may suppress a peer; pending or unrelated queries cannot do so."
   (or (not (quiver--spanning-p))
       (let ((owner (quiver-query-window (quiver--controller-query state))))
-        (not (cl-loop for window in (quiver--annotation-windows)
+        (not (cl-loop for window in (quiver--frame-annotation-windows (window-frame owner))
                       for candidate = (quiver--controller-for-window window)
                       until (eq window owner)
                       thereis (and candidate
@@ -829,6 +843,10 @@ because a native owner or connection scope changed."
             (quiver--schedule-native-retry state)
           (quiver--try-native state)))
       (when (quiver--controller-owned-p state)
+        (when-let* ((session (quiver--controller-renderer state)))
+          (when (and (quiver--session-owned-p session)
+                     (quiver--sync-native-focus-policy session))
+            (quiver--queue-session session)))
         (quiver--sync-highlights state)))))
 
 (defun quiver--annotate (state _result)
@@ -919,28 +937,61 @@ or minimized, so a missed focus notification cannot strand controllers."
                         (window-list frame 'never)))
       (cons frame (and (quiver--frame-active-p frame) t)))))
 
+(defun quiver--focus-snapshot ()
+  "Observe effective frame admission without querying semantic bindings.
+Selected scope retains the existing X11 observation.  Visible scope
+uses one snapshot of the whole graphical terminal, including hidden
+frames and minibuffer state, rather than one timer per frame."
+  (if (not (quiver--multi-frame-p))
+      (quiver--x11-focus-snapshot)
+    (let ((group (quiver--frame-group)))
+      (when (and quiver--managed-buffers
+                 (cl-some
+                  (lambda (frame)
+                    (and (not (frame-parent frame))
+                         (cl-some (lambda (window)
+                                    (memq (window-buffer window) quiver--managed-buffers))
+                                  (window-list frame 'never))))
+                  group))
+        (list :scope 'visible :selection (selected-window)
+              :windows quiver-window-scope
+              :admitted (quiver--compute-admitted-frames group t)
+              :confirming (and (quiver--frame-focus-confirming-p) t)
+              :frames (mapcar (lambda (frame)
+                                (list frame (frame-visible-p frame)
+                                      (frame-selected-window frame)))
+                              group))))))
+
+(defun quiver--focus-snapshot-inactive-p (state)
+  "Whether a non-nil focus observation STATE has no admitted frame."
+  (and state
+       (if (eq (car state) :scope)
+           (null (plist-get state :admitted))
+         (not (cdr state)))))
+
 (defun quiver--cancel-focus-watch ()
-  "Stop watching X11 focus and forget the last observed state."
+  "Stop the shared focus watch and forget the last observed state."
   (when (timerp quiver--focus-watch-timer)
     (cancel-timer quiver--focus-watch-timer))
-  (setq quiver--focus-watch-timer nil quiver--focus-watch-state nil))
+  (setq quiver--focus-watch-timer nil quiver--focus-watch-state nil
+        quiver--frame-focus-admission nil))
 
 (defun quiver--focus-watch-tick ()
-  "Reconcile X11 activity only when it differs from the last observation.
+  "Reconcile frame activity only when it differs from the last observation.
 Native focus notifications and WM property changes need not arrive in
 the same order, and an expected focus notification can be missed.
 Ordinary focused ticks do not snapshot bindings or query providers."
   (when quiver--focus-watch-timer
-    (let ((state (quiver--x11-focus-snapshot)))
+    (let ((state (quiver--focus-snapshot)))
       (when (or (not (equal state quiver--focus-watch-state))
-                (and state (not (cdr state)) quiver--controllers))
+                (and (quiver--focus-snapshot-inactive-p state) quiver--controllers))
         (quiver--observe)))))
 
 (defun quiver--sync-focus-watch ()
-  "Capture current X11 activity and maintain one low-frequency watch.
+  "Capture current frame activity and maintain one low-frequency watch.
 Focus hooks remain the immediate path.  This watch catches missed
 transitions, including focus return after the last controller retired."
-  (if-let* ((state (quiver--x11-focus-snapshot)))
+  (if-let* ((state (quiver--focus-snapshot)))
       (progn
         (setq quiver--focus-watch-state state)
         (unless (timerp quiver--focus-watch-timer)
@@ -954,11 +1005,13 @@ transitions, including focus return after the last controller retired."
   ;; must not be recorded as already observed.
   (quiver--sync-focus-watch)
   (quiver--hover-sync)
-  (let ((queries (delq nil
-                       (mapcar (lambda (window)
-                                 (when-let* ((query (quiver--snapshot window)))
-                                   (cons window query)))
-                               (quiver--annotation-windows)))))
+  (let ((queries
+         (let ((quiver--frame-admission (quiver--compute-admitted-frames nil t)))
+           (delq nil
+                 (mapcar (lambda (window)
+                           (when-let* ((query (quiver--snapshot window)))
+                             (cons window query)))
+                         (quiver--annotation-windows))))))
     ;; Retire obsolete owners together before installing any replacements.
     (quiver--dispose-matching
      (lambda (state)
@@ -973,8 +1026,9 @@ transitions, including focus return after the last controller retired."
           (quiver--reconcile-native state)
         ;; Cancellation may have invoked a provider callback or changed
         ;; window state.  Revalidate before installing a replacement.
-        (when-let* ((query (quiver--snapshot (car entry))))
-          (quiver--start-controller query))))))
+        (unless (quiver--frame-focus-confirming-p)
+          (when-let* ((query (quiver--snapshot (car entry))))
+            (quiver--start-controller query)))))))
 
 (defun quiver--schedule-observe (&rest _)
   "Observe window and scroll changes outside redisplay hooks."
@@ -1043,6 +1097,7 @@ transitions, including focus return after the last controller retired."
     (remove-hook 'window-state-change-functions #'quiver--schedule-observe)
     (remove-hook 'window-scroll-functions #'quiver--schedule-observe)
     (remove-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
+    (remove-hook 'after-make-frame-functions #'quiver--schedule-observe)
     (remove-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
     (remove-hook 'minibuffer-exit-hook #'quiver--schedule-observe)
     (remove-function after-focus-change-function #'quiver--schedule-observe)
@@ -1071,6 +1126,7 @@ transitions, including focus return after the last controller retired."
         ;; Reconcile later, outside the redisplay callback.
         (add-hook 'window-scroll-functions #'quiver--schedule-observe)
         (add-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
+        (add-hook 'after-make-frame-functions #'quiver--schedule-observe)
         (add-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
         (add-hook 'minibuffer-exit-hook #'quiver--schedule-observe)
         (add-function :after after-focus-change-function #'quiver--schedule-observe)
@@ -1101,7 +1157,12 @@ transitions, including focus return after the last controller retired."
                :native-skips quiver--native-skips
                :routing-evaluations quiver--routing-evaluations
                :routing-cache-hits quiver--routing-cache-hits
-               :routing-glyph-probes quiver--routing-glyph-probes)))
+               :routing-glyph-probes quiver--routing-glyph-probes
+               :active-frames (length (delete-dups
+                                       (mapcar (lambda (entry) (window-frame (car entry)))
+                                               quiver--controllers)))
+               :controllers (length quiver--controllers)
+               :sessions (length quiver--sessions))))
     (message "Quiver performance: %S" stats)
     stats))
 
@@ -1121,8 +1182,8 @@ transitions, including focus return after the last controller retired."
                          (quiver--controller-render-error state)))))
     (setq info
           (concat info
-                  (format " | scope: %S | connections: %S | activation: %S | input: %S"
-                          quiver-window-scope quiver-connection-scope quiver-activation
+                  (format " | frames: %S | windows: %S | connections: %S | activation: %S | input: %S"
+                          quiver-frame-scope quiver-window-scope quiver-connection-scope quiver-activation
                           (and state (quiver-query-activation
                                       (quiver--controller-query state))))))
     (message "%s" info)

@@ -194,7 +194,8 @@ and follow the prompts using F8 to inspect independent semantic splits.
 
 - `quiver-backend`: `auto` (native where available, otherwise highlights) or `highlight`. Auto mode keeps highlights if native attachment or a later update fails, and retries a supported graphical backend with exponential backoff (0.5–15 seconds) while the same binding remains eligible in its window. Recovery reuses the accepted semantic result without contacting the language server; it never compiles a module or replaces a manual drawing. Highlight-only and unsupported window systems do not retry.
 - `quiver-activation`: `point` (default), `hover`, or `both`.
-- `quiver-window-scope`: `selected` (default), or `visible` for simultaneous independent annotations in the selected frame.
+- `quiver-frame-scope`: `selected` (default), or `visible` for independent annotations in visible top-level frames on the selected graphical terminal.
+- `quiver-window-scope`: `selected` (default), or `visible` for simultaneous independent annotations in each eligible frame.
 - `quiver-connection-scope`: `window` (default), or `frame` to connect visible endpoints in compatible documents in the same frame.
 - `quiver-idle-delay`: 0.2 seconds by default for uncached point bindings.
 - `quiver-hover-delay`: 0.15 seconds of stable pointer hits before an uncached hover request.
@@ -252,15 +253,15 @@ Opt in globally:
       quiver-activation 'both)
 ```
 
-Each ordinary split displaying a managed buffer in the selected, focused
+Each ordinary split displaying a managed buffer in an eligible
 frame follows its own editing point, including independent points in two
 views of the same buffer. With `both`, only the selected split switches
 to hover; with `hover` alone, unselected graphical splits receive no
 annotation. A failed native drawing falls back to highlights and retries
 only in its own window, without replacing siblings or querying the
 provider again. Focus loss and minibuffer activation suspend all
-automatic annotations in the frame. Other top-level frames are outside
-this scope.
+automatic annotations in the default selected-frame scope. Opt in to
+multiple top-level frames separately.
 
 The default `selected` policy is unchanged. A manual `quiver-draw` still
 replaces all native drawings and takes precedence while it exists.
@@ -268,6 +269,40 @@ Automatic annotations use highlights during manual drawing and may
 resume their native surfaces on the next observation after it clears.
 Disable semantic mode for a persistent clear, or use `quiver-refresh`
 to discard cached results and requery all eligible visible buffers.
+
+### Multiple top-level frames
+
+Opt in independently of window and connection scope:
+
+```elisp
+(setq quiver-frame-scope 'visible
+      quiver-window-scope 'visible
+      quiver-connection-scope 'frame)
+```
+
+Each eligible frame has its own selected window, controller ownership,
+native clip, resource lifetime and backing scale. Even when two frames
+show the same binding, each has an independent arrow. Selecting one
+Emacs frame does not retire the other frame's point-based annotations.
+Combined activation uses point in background frames; hover-only mode
+still follows just the focused selected window. One shared focus
+watcher observes frame visibility and effective application focus.
+Asynchronous focus-out/focus-in handoffs retain existing owners while
+focus loss is being confirmed; a persistent loss retires the group's
+automatic annotations. Known external X11 focus is handled immediately,
+and Windows workers independently hide on external foreground focus.
+Returning to the application reuses still-valid cached bindings.
+
+Only ordinary visible graphical top-level frames on the selected
+graphical terminal participate. Child, minibuffer-only, hidden and
+iconified frames do not own automatic drawings. Separate graphical terminals and text terminals are not pooled, even
+if multiple displays are connected to one Emacs process. A minibuffer suspends its originating
+frame and its host, not unrelated frames. Unsupported renderers retain
+local highlight fallback. Manual drawing still has global priority.
+Arrows may connect windows within one frame, never two OS windows.
+On Windows, visible-frame scope requires the version 2 native helper;
+run `M-x quiver-build-native` to upgrade. Older helpers remain compatible
+with the default selected-frame scope.
 
 ### Connections across splits
 
@@ -286,8 +321,9 @@ a visible occurrence in another view or another compatible source file.
 The definition may itself be visible only in another split. Prefer placements in the
 activation window, preserve local routes, and reuse the remaining arrow
 budget for spanning paths. When visible-window activation produces
-multiple results for the same qualified definition and connection, the
-selected-first controller owns the native drawing; other controllers
+multiple results for the same qualified definition and connection within
+one frame, that frame's selected-first controller owns the native drawing;
+other controllers
 retain local occurrence highlights. Scrolling, resizing and showing
 another already captured document reconcile geometry without new
 provider requests. Native failure or absence of a drawable connection
@@ -372,7 +408,7 @@ partial requests and nil results are not cached.
 Use `M-x quiver-refresh` to discard the cache and reapply settings.
 `M-x quiver-performance-diagnostics` reports per-buffer cache hits, misses,
 provider requests and last accepted request latency in milliseconds, plus
-process-wide native update and no-op counts, candidate evaluations,
+process-wide native update and no-op counts, active frame/controller/session counts, candidate evaluations,
 route-cache hits and glyph probes. Obstacle-aware routing measures
 displayed glyphs before looking up its two-entry per-session route cache
 (local/expanded inputs); identical measured geometry and style reuse the
@@ -467,7 +503,7 @@ a desktop maintainer check. The ERT suite includes real Lisp scope tests
 (skipped without elisp-scope), plus a real lsp-mode stdio integration test.
 See GitHub Actions for the current automated test and build results.
 
-- Automatic annotations are limited to the selected frame, with selected-window scope by default and opt-in visible-window scope. Opt-in frame connection scope can span compatible open documents; no cross-frame arrows. Automatic annotations clear on known graphical focus loss or minibuffer activation. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
+- Automatic annotations default to the selected frame and window, with independent opt-in visible-frame and visible-window scopes. Opt-in frame connection scope can span compatible open documents; no cross-frame arrows. Automatic annotations clear on known graphical application focus loss or when their frame is suspended by minibuffer activation. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing. Opt-in obstacle-aware routing samples displayed text and other routes within a bounded budget; avoidance is not guaranteed.
 - On macOS, each drawing owns its own clipped CoreAnimation layer tree and weak view reference. Initial binding uses temporary frame-title matching. X11 binds by the inner window ID.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
@@ -482,8 +518,7 @@ source buffer in two splits at different bindings. Switch selection,
 replace one split with a different buffer, and delete a split while a
 semantic request is pending. The eligible sibling should retain its
 drawing. Switch to another GUI frame, focus another application, enter
-and leave the minibuffer, and close the frame showing arrows. Ineligible
-automatic annotations should clear and eligible bindings should resume.
+and leave the minibuffer, and close the frame showing arrows. With visible-frame scope, verify independent drawings persist while switching between Emacs frames; hidden/deleted frames and genuine app focus loss should retire only the affected owners. Eligible cached bindings should resume.
 Batch tests cover controller transitions; the X11 GUI lab also verifies
 real application focus changes, and the Linux/Windows labs exercise
 physical input and independent native lifecycle. Run the graphical NS

@@ -12,8 +12,8 @@ using namespace quiver_win32;
 constexpr size_t max_line = 32768;
 constexpr size_t max_curves = 100;
 
-void acknowledge(Surface& s, uint64_t serial) {
-    printf("drawn %llu %llu %ld %ld %d %d %u %d\n",
+void acknowledge(Surface& s, uint64_t serial, const char* kind = "drawn") {
+    printf("%s %llu %llu %ld %ld %d %d %u %d\n", kind,
            static_cast<unsigned long long>(serial),
            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s.overlay)),
            s.position.x, s.position.y, s.width, s.height, s.overlay_dpi,
@@ -40,7 +40,11 @@ bool command(Surface& s, const std::string& line, uint64_t& serial, bool& raster
         fflush(stdout);
         return true;
     }
-    if (op != "draw") throw std::runtime_error("Unknown renderer command");
+    if (op != "draw" && op != "draw-app")
+        throw std::runtime_error("Unknown renderer command");
+    // The focus policy is part of each complete draw generation, so
+    // changing the Lisp scope does not require replacing the worker.
+    s.application_focus = op == "draw-app";
     Style style{};
     int flip = 0;
     size_t count = 0;
@@ -87,7 +91,7 @@ bool command(Surface& s, const std::string& line, uint64_t& serial, bool& raster
 
 int run(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--version") {
-        puts("quiver-win32 1");
+        puts("quiver-win32 2");
         return 0;
     }
     if (argc != 4 || std::wstring(argv[1]) != L"--serve")
@@ -103,7 +107,7 @@ int run(int argc, wchar_t** argv) {
     check(input && input != INVALID_HANDLE_VALUE && GetFileType(input) == FILE_TYPE_PIPE,
           "Expected private command pipe");
     _setmode(_fileno(stdout), _O_BINARY);
-    printf("ready 1 %llu\n",
+    printf("ready 2 %llu\n",
            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(surface.overlay)));
     fflush(stdout);
     std::string pending;
@@ -118,7 +122,15 @@ int run(int argc, wchar_t** argv) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        if (raster && !sync_window(surface)) break;
+        if (raster) {
+            const bool was_visible = surface.visible;
+            const POINT old_position = surface.position;
+            if (!sync_window(surface)) break;
+            if (surface.visible != was_visible ||
+                (surface.visible && (surface.position.x != old_position.x ||
+                                     surface.position.y != old_position.y)))
+                acknowledge(surface, serial, "presented");
+        }
         DWORD available = 0;
         if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) {
             if (GetLastError() == ERROR_BROKEN_PIPE) return 0;

@@ -69,11 +69,15 @@ INSPECT () returns backend diagnostic information.
 Optional GEOMETRY-KEY () returns a comparable snapshot of native geometry
 and invalidation state.  A changed key requests a new Lisp geometry pass,
 even when the editor does not report a window resize.
+Optional FOCUS-POLICY (APPLICATION-FOCUS) selects whether an automatic
+drawing may remain visible when a different frame of the same editor
+process has focus.  Return non-nil only on a policy change; the next
+UPDATE must apply the policy even when geometry is unchanged.
 Optional INSTANTIATE (FRAME) returns a fresh operation set whose callbacks
 share only that instance's resources.  It must not bind or allocate resources
 requiring cleanup.  Descriptors without INSTANTIATE use singleton resources.
 No operation may select a window, modify the buffer or intercept input."
-  name load bind update hide clear inspect geometry-key instantiate)
+  name load bind update hide clear inspect geometry-key instantiate focus-policy)
 
 (defun quiver--ns-load (frame directory)
   "Load the macOS module from DIRECTORY for FRAME, or signal an error."

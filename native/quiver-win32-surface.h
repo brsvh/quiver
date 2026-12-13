@@ -50,6 +50,8 @@ struct Surface {
     UINT overlay_dpi = 0;
     ULONGLONG invalid_since = 0;
     bool visible = false;
+    // Default/direct probe retains exact foreground HWND policy.
+    bool application_focus = false;
 
     void release_raster() {
         if (dc && old_bitmap && old_bitmap != HGDI_ERROR) SelectObject(dc, old_bitmap);
@@ -179,6 +181,40 @@ bool wait_for_geometry(Surface& s, const char* reason) {
     return false;
 }
 
+bool foreground_permits(const Surface& s) {
+    HWND foreground = GetForegroundWindow();
+    if (foreground == s.owner) return true;
+    if (!s.application_focus || !foreground) return false;
+    DWORD pid = 0;
+    return GetWindowThreadProcessId(foreground, &pid) && pid == s.pid;
+}
+
+// An owned popup must not be raised above a different Emacs frame.
+// Creating or showing a popup can change its stacking position. Keep it
+// within the contiguous group immediately above its actual owner, without
+// activating it or moving that owner. Multiple independent split popups
+// belonging to the same HWND must not fight for the immediately adjacent
+// position. Bound the traversal in case the window list changes.
+bool place_owned_popup(const Surface& s, bool show) {
+    HWND above = GetWindow(s.owner, GW_HWNDPREV);
+    HWND candidate = above;
+    bool in_group = false;
+    for (unsigned int i = 0; candidate && i < 256; ++i) {
+        if (candidate == s.overlay) {
+            in_group = true;
+            break;
+        }
+        if (GetWindow(candidate, GW_OWNER) != s.owner) break;
+        candidate = GetWindow(candidate, GW_HWNDPREV);
+    }
+    if (in_group && !show) return true;
+    UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (show) flags |= SWP_SHOWWINDOW;
+    if (in_group) flags |= SWP_NOZORDER;
+    return SetWindowPos(s.overlay, above ? above : HWND_TOP,
+                        0, 0, 0, 0, flags) != FALSE;
+}
+
 bool sync_window(Surface& s) {
     if (!parent_alive(s)) {
         fprintf(stderr, "retired: frame or owner process lost\n");
@@ -220,7 +256,7 @@ bool sync_window(Surface& s) {
         fprintf(stderr, "client geometry settled\n");
         s.invalid_since = 0;
     }
-    if (GetForegroundWindow() != s.owner) {
+    if (!foreground_permits(s)) {
         hide(s);
         return true;
     }
@@ -233,8 +269,18 @@ bool sync_window(Surface& s) {
                                   s.dc, &source, 0, &blend, ULW_ALPHA) != FALSE,
               "UpdateLayeredWindow");
         s.position = destination;
-        ShowWindow(s.overlay, SW_SHOWNOACTIVATE);
+        if (s.application_focus) {
+            if (!place_owned_popup(s, true)) {
+                ShowWindow(s.overlay, SW_HIDE);
+                return false;
+            }
+        } else {
+            ShowWindow(s.overlay, SW_SHOWNOACTIVATE);
+        }
         s.visible = true;
+    } else if (s.application_focus && !place_owned_popup(s, false)) {
+        hide(s);
+        return false;
     }
     return true;
 }

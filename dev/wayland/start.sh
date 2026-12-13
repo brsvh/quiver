@@ -66,7 +66,7 @@ pids=()
 compositor_log="/tmp/quiver-$compositor.log"
 cleanup() {
     if [[ -n ${QUIVER_PROBE_OUTPUT:-} && -w $QUIVER_PROBE_OUTPUT ]]; then
-        for log in "$compositor_log" /tmp/quiver-xvfb.log /tmp/quiver-wayland-info.log /tmp/quiver-emacs.log /tmp/quiver-span-emacs.log; do
+        for log in "$compositor_log" /tmp/quiver-xvfb.log /tmp/quiver-wayland-info.log /tmp/quiver-emacs.log /tmp/quiver-span-emacs.log /tmp/quiver-frame-emacs.log; do
             if [[ -f "$log" ]]; then cp "$log" "$QUIVER_PROBE_OUTPUT/" || true; fi
         done
         if [[ "$compositor" == kwin && "$QUIVER_WAYLAND_SCALE" == 1.5 &&
@@ -260,6 +260,10 @@ if [[ "$mode" == smoke || "$mode" == mixed ]]; then
         mkdir -p "$span_output"
         QUIVER_PROBE_OUTPUT="$span_output" run_probe \
             tests/quiver-pgtk-span-smoke.el /tmp/quiver-span-emacs.log
+        frame_output="${QUIVER_PROBE_OUTPUT:-$(mktemp -d)}/frames"
+        mkdir -p "$frame_output"
+        QUIVER_PROBE_OUTPUT="$frame_output" run_probe \
+            tests/quiver-frame-smoke.el /tmp/quiver-frame-emacs.log
     fi
     run_probe "$test_file" /tmp/quiver-emacs.log
     exit 0

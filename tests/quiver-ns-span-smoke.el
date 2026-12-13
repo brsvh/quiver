@@ -77,7 +77,8 @@
   (if (null quiver-ns-span-sides)
       (progn
         (setq quiver-ns-span-stage nil)
-        (message "NS spanning smoke passed in both orientations"))
+        (message "NS spanning smoke passed in both orientations; starting frame smoke")
+        (load (expand-file-name "tests/quiver-frame-smoke.el" quiver--directory) nil t))
     (let ((previous quiver-ns-span-fixture))
       (setq quiver-ns-span-fixture (quiver-span-test-setup (pop quiver-ns-span-sides)))
       (when previous (kill-buffer (quiver-span-fixture-buffer previous))))

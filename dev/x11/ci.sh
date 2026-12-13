@@ -107,3 +107,19 @@ for scenario in binary binary-picom alpha fallback; do
   echo "::endgroup::"
 done
 
+
+printf '\n== %s ==\n' 'Verify independent native top-level frames'
+for scenario in binary alpha-glx; do
+  compositor=0
+  backend=xrender
+  renderer=binary
+  if [[ "$scenario" == alpha-glx ]]; then compositor=1; backend=glx; renderer=alpha; fi
+  output="$RUNNER_TEMP/quiver-x11/frames-$scenario"
+  mkdir -p "$output"
+  chmod 777 "$output"
+  docker run --init --rm -e QUIVER_COMPOSITOR="$compositor" \
+    -e QUIVER_PICOM_BACKEND="$backend" -e QUIVER_MULTI_RENDERER="$renderer" \
+    -e QUIVER_PROBE_OUTPUT=/output \
+    -v "$PWD:/checkout:ro" -v "$output:/output" \
+    quiver-x11-ci bash dev/x11/run-gui.sh bash -c 'make all && emacs -Q -L . -l tests/quiver-frame-smoke.el'
+done

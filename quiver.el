@@ -1020,11 +1020,21 @@ Only interactive diagnostics and developer conveniences use this lookup."
       (when-let* ((renderer (quiver--session-renderer session)))
         (funcall (quiver--renderer-hide renderer))))))
 
+(defun quiver--sync-native-focus-policy (session)
+  "Apply SESSION's automatic frame focus policy to its renderer.
+Return non-nil if the native policy changed.  Manual drawings and the
+default selected-frame scope keep their original focus policy."
+  (when-let* ((renderer (quiver--session-renderer session))
+              (setter (quiver--renderer-focus-policy renderer)))
+    (funcall setter (and (quiver--session-automatic session)
+                         (quiver--multi-frame-p) t))))
+
 (defun quiver--paint (clip curves style flip-y &optional session)
   "Paint CURVES within CLIP using STYLE and FLIP-Y for SESSION.
 Count whether the native layer changed."
   (let ((session (or session (quiver--current-session))))
     (when (quiver--session-owned-p session)
+      (quiver--sync-native-focus-policy session)
       (let* ((renderer (quiver--session-renderer session))
              (status (funcall (quiver--renderer-update renderer)
                               clip (vconcat curves) style flip-y)))
@@ -1062,54 +1072,250 @@ Count whether the native layer changed."
               (+ (ash (car value) 16) (cdr value))))))
     (when (and id (< 0 id) (<= id #xffffffff)) id)))
 
+(defun quiver--x11-active-window-id (frame)
+  "Return the WM's active top-level client XID on FRAME's display."
+  (when (and (eq (window-system frame) 'x)
+             (fboundp 'x-window-property))
+    (condition-case nil
+        (quiver--x11-window-number
+         (x-window-property "_NET_ACTIVE_WINDOW" frame "WINDOW" 0 nil t))
+      (error nil))))
+
 (defun quiver--x11-active-client-p (frame)
   "Whether the X11 window manager still identifies FRAME as active.
-Temporary input grabs can produce focus-out events without changing
-the active client.  Consult the EWMH root WINDOW property on FRAME's
-own display; missing or invalid information does not override focus loss."
+Temporary input grabs can produce focus-out without changing the active
+client.  Missing or invalid WM information does not override focus loss."
   (and (eq (window-system frame) 'x)
        (not (frame-parent frame))
-       (fboundp 'x-window-property)
        (condition-case nil
            (let ((outer (quiver--x11-window-number
                          (frame-parameter frame 'outer-window-id)))
-                 (active (quiver--x11-window-number
-                          (x-window-property "_NET_ACTIVE_WINDOW"
-                                             frame "WINDOW" 0 nil t))))
+                 (active (quiver--x11-active-window-id frame)))
              (and outer active (= outer active)))
          (error nil))))
 
 (defun quiver--frame-active-p (frame)
-  "Whether FRAME is eligible for automatic annotations.
-An unknown focus state is not evidence of focus loss.  On X11, an
-explicitly active WM client can corroborate focus during a transient grab."
+  "Whether FRAME is visible and has focus or unknown focus.
+On X11, the WM's active client can corroborate focus during a grab."
   (and (frame-live-p frame)
        (or (not (display-graphic-p frame))
            (and (eq (frame-visible-p frame) t)
                 (or (frame-focus-state frame)
                     (quiver--x11-active-client-p frame))))))
 
+(defcustom quiver-frame-scope 'selected
+  "Choose which top-level frames receive automatic annotations.
+The default, `selected', preserves selected-frame behavior.
+With `visible', annotate visible ordinary graphical frames sharing
+the selected frame's graphical terminal.  Focus in any visible Emacs
+frame on that terminal keeps the group active.  Independent graphical
+terminals/displays and text terminals are not pooled; a selected text
+terminal retains selected-frame behavior.  Hidden, iconified, child
+and minibuffer-only frames cannot own automatic drawings in this mode.
+Connections remain frame-local.  Manual drawings are unaffected.
+Set this policy globally."
+  :type '(choice (const :tag "Selected frame" selected)
+                 (const :tag "Visible frames on selected graphical terminal" visible))
+  :group 'quiver)
+
 (defcustom quiver-window-scope 'selected
   "Choose which windows receive automatic semantic annotations.
-The default, selected, follows only the selected ordinary window.
-The visible choice follows each managed ordinary window in the selected
-frame, using its own point.  GUI hover remains selected-window-only.
-Both choices suspend automatic annotations during minibuffer activation
-or known graphical focus loss.  Manual drawings are unaffected.
-This is a frame-wide policy; set it globally."
-  :type '(choice (const :tag "Selected window" selected)
-                 (const :tag "Visible windows in selected frame" visible))
+The default, selected, follows each eligible frame's selected window.
+The visible choice follows each managed ordinary window in eligible
+frames, using its own point.  GUI hover remains selected-window-only.
+With selected frame scope, minibuffer activation suspends annotations
+as before; with visible frame scope, suspend only the originating
+frame and minibuffer host.  Known application focus loss suspends
+the entire eligible group.  Manual drawings are unaffected.
+This is a global policy."
+  :type '(choice (const :tag "Selected window in each eligible frame" selected)
+                 (const :tag "Visible windows in eligible frames" visible))
   :group 'quiver)
+
+(defvar quiver--frame-admission :uncached
+  "Dynamic frame admission snapshot used only while gathering queries.")
+
+(defvar quiver--frame-focus-admission nil
+  "Last confirmed graphical group and its pending focus-loss deadline.
+A three-element list (GROUP-KEY OWNERS DEADLINE), or nil.
+This state belongs to the one shared focus observer, never to a frame.")
+
+(defconst quiver--frame-focus-confirmation-delay 0.2
+  "Seconds of continuously uncorroborated focus loss before retiring owners.")
+
+(defun quiver--multi-frame-p ()
+  "Whether the selected graphical terminal uses independent frame scope."
+  (and (eq quiver-frame-scope 'visible)
+       (display-graphic-p (selected-frame))))
+
+(defun quiver--frame-group ()
+  "Return frames on the selected graphical terminal, selected first.
+Hidden frames remain in the group for visibility observation.  Child
+and minibuffer-only frames can witness application focus but cannot
+own an automatic drawing.  Do not pool different displays or terminals."
+  (let ((selected (selected-frame)))
+    (if (not (quiver--multi-frame-p))
+        (list selected)
+      (let ((terminal (frame-terminal selected))
+            (backend (window-system selected)))
+        (cons selected
+              (cl-remove-if-not
+               (lambda (frame)
+                 (and (not (eq frame selected)) (frame-live-p frame)
+                      (eq (frame-terminal frame) terminal)
+                      (eq (window-system frame) backend)))
+               (frame-list)))))))
+
+(defun quiver--win32-group-presentation-p (group)
+  "Whether a live application-focus worker corroborates GROUP's focus.
+Version 2 workers independently check the actual foreground process and
+report both mapping and unmapping.  A mapped current drawing is positive
+evidence during the gap between Emacs focus-out and focus-in events.
+A dead, failed, pending, or foreground-window-only worker is not evidence."
+  (and group (eq (window-system (car group)) 'w32)
+       (cl-some
+        (lambda (entry)
+          (let* ((window (car entry))
+                 (session (cdr entry))
+                 (renderer (quiver--session-renderer session)))
+            (when (and (window-live-p window)
+                       (memq (window-frame window) group)
+                       (quiver--session-automatic session)
+                       renderer
+                       (eq (quiver--renderer-name renderer) 'w32)
+                       (quiver--renderer-inspect renderer))
+              (let ((info (ignore-errors
+                            (funcall (quiver--renderer-inspect renderer)))))
+                (and (plist-get info :bound)
+                     (not (plist-get info :failure))
+                     (eql (plist-get info :protocol) 2)
+                     (plist-get info :application-focus)
+                     (eq (plist-get info :status) 'drawn)
+                     (plist-get info :mapped))))))
+        quiver--sessions)))
+
+(defun quiver--frame-group-focus (group)
+  "Return active, external or uncertain for GROUP's current focus.
+Emacs focus events are asynchronous.  Use a single EWMH observation or
+the native Windows presentation guard as corroboration where available.
+Only a valid external X11 active client is an explicit negative witness;
+an interval with no Emacs focus-in event is otherwise uncertain."
+  (let* ((visible (cl-remove-if-not
+                   (lambda (frame)
+                     (and (frame-live-p frame) (eq (frame-visible-p frame) t)))
+                   group))
+         (selected (car group))
+         (focused (cl-some (lambda (frame) (eq (frame-focus-state frame) t))
+                           visible)))
+    (cond
+     (focused 'active)
+     ((quiver--win32-group-presentation-p visible) 'active)
+     (t
+      (let ((active (and visible (quiver--x11-active-window-id selected))))
+        (cond
+         (active
+          (if (cl-some
+               (lambda (frame)
+                 (and (not (frame-parent frame))
+                      (equal active
+                             (quiver--x11-window-number
+                              (frame-parameter frame 'outer-window-id)))))
+               visible)
+              'active
+            'external))
+         ((and (memq selected visible)
+               (eq (frame-focus-state selected) 'unknown))
+          'active)
+         (t 'uncertain)))))))
+
+(defun quiver--frame-group-active-p (group)
+  "Whether GROUP currently has positive application focus evidence."
+  (eq (quiver--frame-group-focus group) 'active))
+
+(defun quiver--frame-focus-confirming-p ()
+  "Whether the shared observer is confirming a possible focus-out gap."
+  (and (quiver--multi-frame-p)
+       (nth 2 quiver--frame-focus-admission)
+       (< (float-time) (nth 2 quiver--frame-focus-admission))))
+
+(defun quiver--settle-frame-focus (group eligible focus)
+  "Return stable owners in GROUP from ELIGIBLE and observed FOCUS.
+On a transient absence of focus evidence retain only previously admitted
+owners.  Hidden/deleted frames and minibuffer exclusions still take effect
+immediately.  The existing half-second watch confirms persistent loss;
+there is no per-frame timer or delayed native repaint."
+  (let* ((frame (car group))
+         (key (list (frame-terminal frame) (window-system frame)))
+         (previous quiver--frame-focus-admission))
+    (cond
+     ((eq focus 'active)
+      (setq quiver--frame-focus-admission (list key eligible nil))
+      eligible)
+     ((or (eq focus 'external)
+          (not (equal key (car previous))))
+      (setq quiver--frame-focus-admission nil)
+      nil)
+     ((cadr previous)
+      ;; Once the deadline expires, do not start another grace period
+      ;; until a positive focus observation has reset this state.
+      (unless (nth 2 previous)
+        (setf (nth 2 previous)
+              (+ (float-time) quiver--frame-focus-confirmation-delay)))
+      (when (quiver--frame-focus-confirming-p)
+        (cl-remove-if-not (lambda (owner) (memq owner (cadr previous)))
+                          eligible))))))
+
+(defun quiver--minibuffer-blocked-frames ()
+  "Return frames suspended by the currently active minibuffer.
+A shared minibuffer belongs to its host, but also suspends the ordinary
+frame from which the prompt was invoked."
+  (when-let* ((mini (active-minibuffer-window)))
+    (let ((origin (minibuffer-selected-window)))
+      (delete-dups
+       (delq nil (list (window-frame mini)
+                       (and (window-live-p origin) (window-frame origin))))))))
+
+(defun quiver--compute-admitted-frames (&optional group settle)
+  "Compute currently admitted automatic frame owners from GROUP.
+With SETTLE, preserve existing owners through a short unconfirmed focus
+transition.  Raw admission without SETTLE is useful for diagnostics.
+Selected scope retains the original focus and minibuffer policy."
+  (if (not (quiver--multi-frame-p))
+      (progn
+        (when settle (setq quiver--frame-focus-admission nil))
+        (when (and (not (active-minibuffer-window))
+                   (quiver--frame-active-p (selected-frame)))
+          (list (selected-frame))))
+    (let* ((frames (or group (quiver--frame-group)))
+           (blocked (quiver--minibuffer-blocked-frames))
+           (eligible
+            (cl-remove-if-not
+             (lambda (frame)
+               (and (frame-live-p frame)
+                    (eq (frame-visible-p frame) t)
+                    (not (frame-parent frame))
+                    (not (eq (frame-parameter frame 'minibuffer) 'only))
+                    (not (memq frame blocked))))
+             frames))
+           (focus (quiver--frame-group-focus frames)))
+      (if settle
+          (quiver--settle-frame-focus frames eligible focus)
+        (when (eq focus 'active) eligible)))))
+
+(defun quiver--admitted-frames ()
+  "Return automatic frame owners without changing frame selection."
+  (if (eq quiver--frame-admission :uncached)
+      (quiver--compute-admitted-frames nil t)
+    quiver--frame-admission))
 
 (defun quiver--semantic-window-p (window)
   "Whether WINDOW is eligible for automatic annotations under current scope."
   (and (window-live-p window)
-       (eq (window-frame window) (selected-frame))
-       (or (eq quiver-window-scope 'visible)
-           (eq window (selected-window)))
        (not (window-minibuffer-p window))
-       (not (active-minibuffer-window))
-       (quiver--frame-active-p (window-frame window))))
+       (let ((frame (window-frame window)))
+         (and (memq frame (quiver--admitted-frames))
+              (or (eq quiver-window-scope 'visible)
+                  (eq window (frame-selected-window frame)))))))
 
 (defun quiver--session-ready-p (session)
   "Check SESSION before drawing, hiding or releasing it if necessary.

@@ -5,7 +5,7 @@
 - [ ] Review all changes as the human maintainer, including the AI-assisted source.
 - [ ] Ensure all CI jobs are green, including actual archive build/install and package-lint checks.
 - [ ] Review checkdoc and package-lint warnings; fix or explain relevant issues.
-- [ ] Smoke-test Eglot, Emacs Lisp, point/hover, window transitions and native rebuild in graphical macOS Emacs. For 0.5.0, run `make ns-gui-smoke`, including both real reference clicks and F8 stage transitions. The headless CI layer and handle tests are not a GUI test.
+- [ ] Smoke-test Eglot, Emacs Lisp, point/hover, window transitions and native rebuild in graphical macOS Emacs. For 0.6.0, run `make ns-gui-smoke`, including real reference clicks, F8 stage transitions, and the final automatic two-frame lifecycle checks. The headless CI layer and handle tests are not a GUI test.
 - [ ] Verify the end-to-end visible-window suite on X11, Wayland and Windows, including independent recovery and cleanup. For 0.5.0 the feature integration passed [all 17 CI jobs](https://github.com/vidjuheffex/quiver/actions/runs/49093752336); recheck the release commit.
 - [ ] Verify all three native Windows GUI lanes, including the installed build and worker-loss recovery. Where available, smoke-test on a physical Windows desktop; CI uses Windows Server 2025 with native Emacs 30.2 x64.
 - [ ] Capture a real demo GIF or screenshot and add it to the README.
@@ -33,7 +33,7 @@ make package-lint
 make melpa-smoke
 ```
 
-On macOS also run `make native-smoke` and `make ns-gui-smoke` using a graphical NS Emacs executable. The latter opens two independent splits, then public same-document spanning fixtures in both orientations. Click the indicated reference glyphs and follow its prompts with `F8` (on Macs with media keys, Fn+F8). Verify the spanning paths, shrink, hide, restore and final clear visually. Verify visible arrows and physical clicks. Do not use the minibuffer between stages: it deliberately suspends automatic annotations. The native layer and ABI tests alone do not validate the desktop. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). On Windows use
+On macOS also run `make native-smoke` and `make ns-gui-smoke` using a graphical NS Emacs executable. The latter opens two independent splits, then public same-document spanning fixtures in both orientations. After those interactive stages, it runs a real two-frame lifecycle fixture with frame switching, same/different documents, visibility changes, renderer recovery and deletion. Watch for the final multi-frame smoke success message. Click the indicated reference glyphs and follow its prompts with `F8` (on Macs with media keys, Fn+F8). Verify the spanning paths, shrink, hide, restore and final clear visually. Verify visible arrows and physical clicks. Do not use the minibuffer between stages: it deliberately suspends automatic annotations. The native layer and ABI tests alone do not validate the desktop. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). On Windows use
 `M-x quiver-build-native` or `build-windows.ps1` with the Visual C++
 x64 build tools and run the GUI checks described in the
 [Windows lab](windows-development.md). The MELPA smoke

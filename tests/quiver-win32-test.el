@@ -36,7 +36,7 @@
 
 (ert-deftest quiver-win32-rejects-invalid-protocol ()
   (let ((worker (quiver-win32--worker-create :serial 0)))
-    (should-error (quiver-win32--accept-line worker "ready 2 123"))
+    (should-error (quiver-win32--accept-line worker "ready 3 123"))
     (should-error (quiver-win32--accept-line worker "ready 1 0"))
     (should-error (quiver-win32--accept-line worker "ready 1 1oops"))
     (quiver-win32--accept-line worker "ready 1 123")
@@ -102,3 +102,63 @@
       (should-not (plist-get (funcall (quiver--renderer-inspect a)) :status))
       (should (eq (plist-get (funcall (quiver--renderer-inspect b)) :status) 'ready))
       (funcall (quiver--renderer-clear b)))))
+
+(ert-deftest quiver-win32-application-focus-policy-is-part-of-draw-generation ()
+  (let ((worker (quiver-win32--worker-create
+                 :serial 0 :status 'ready :protocol 2 :process 'fake))
+        (clip [8.0 4.0 100.0 100.0])
+        (curves [[1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0]])
+        (style [0.0 1.0 1.0 0.65 3.0])
+        messages)
+    (cl-letf (((symbol-function 'quiver-win32--check) #'ignore)
+              ((symbol-function 'process-send-string)
+               (lambda (_process command) (push command messages))))
+      (should (eq :pending (quiver-win32--update worker clip curves style nil)))
+      (should (string-prefix-p "draw 1 " (car messages)))
+      (setf (quiver-win32--worker-status worker) 'drawn)
+      (should (quiver-win32--focus-policy worker t))
+      (should-not (quiver-win32--focus-policy worker t))
+      (should (eq :pending (quiver-win32--update worker clip curves style nil)))
+      (should (string-prefix-p "draw-app 2 " (car messages)))
+      (should (eq :pending (quiver-win32--update worker clip curves style nil)))
+      (should (= 2 (length messages)))
+      (setf (quiver-win32--worker-status worker) 'drawn)
+      (should (quiver-win32--focus-policy worker nil))
+      (should (eq :pending (quiver-win32--update worker clip curves style nil)))
+      (should (string-prefix-p "draw 3 " (car messages))))))
+
+(ert-deftest quiver-win32-application-focus-requires-capable-helper ()
+  (let ((worker (quiver-win32--worker-create :serial 0 :status 'starting
+                                            :application-focus t)))
+    (cl-letf (((symbol-function 'quiver-win32--check) #'ignore)
+              ((symbol-function 'process-send-string)
+               (lambda (&rest _) (ert-fail "Sent unsupported draw"))))
+      (should (eq :pending
+                  (quiver-win32--update worker [0.0 0.0 100.0 100.0]
+                                        [[1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0]]
+                                        [0.0 1.0 1.0 0.65 3.0] nil)))
+      (quiver-win32--accept-line worker "ready 1 123")
+      (should-error (quiver-win32--update worker [0.0 0.0 100.0 100.0]
+                                          [[1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0]]
+                                          [0.0 1.0 1.0 0.65 3.0] nil)
+                    :type 'user-error))))
+
+(ert-deftest quiver-win32-presentation-updates-only-current-acknowledged-raster ()
+  (let ((worker (quiver-win32--worker-create :serial 3 :status 'pending :key '(draw))))
+    (quiver-win32--accept-line worker "ready 2 123")
+    (should-error (quiver-win32--accept-line worker "presented 3 123 10 20 100 100 96 1"))
+    (quiver-win32--accept-line worker "drawn 3 123 10 20 100 100 96 0")
+    (should-not (plist-get (quiver-win32--worker-info worker) :mapped))
+    (quiver-win32--accept-line worker "presented 3 123 30 40 100 100 96 1")
+    (should (plist-get (quiver-win32--worker-info worker) :mapped))
+    (should (= 30 (plist-get (quiver-win32--worker-info worker) :root-x)))
+    (quiver-win32--accept-line worker "presented 3 123 30 40 100 100 96 0")
+    (should-not (plist-get (quiver-win32--worker-info worker) :mapped))
+    (should-error (quiver-win32--accept-line worker "presented 4 123 30 40 100 100 96 1"))
+    (setf (quiver-win32--worker-serial worker) 4
+          (quiver-win32--worker-status worker) 'pending
+          (quiver-win32--worker-key worker) '(hide))
+    (quiver-win32--accept-line worker "presented 3 123 30 40 100 100 96 1")
+    (should-not (plist-get (quiver-win32--worker-info worker) :mapped))
+    (quiver-win32--accept-line worker "hidden 4")
+    (should-not (quiver-win32--worker-info worker))))

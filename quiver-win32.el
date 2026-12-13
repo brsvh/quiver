@@ -31,7 +31,8 @@
 (defvar quiver-win32--helper nil)
 
 (cl-defstruct (quiver-win32--worker (:constructor quiver-win32--worker-create))
-  helper process stderr serial ready status key info deadline failure)
+  helper process stderr serial ready status key info deadline failure
+  protocol application-focus)
 
 (defun quiver-win32--load (frame directory)
   "Check FRAME and the installed helper in DIRECTORY without starting it."
@@ -58,6 +59,8 @@
           (quiver-win32--worker-stderr worker) nil
           (quiver-win32--worker-serial worker) 0
           (quiver-win32--worker-ready worker) nil
+          (quiver-win32--worker-protocol worker) nil
+          (quiver-win32--worker-application-focus worker) nil
           (quiver-win32--worker-status worker) nil
           (quiver-win32--worker-key worker) nil
           (quiver-win32--worker-info worker) nil
@@ -99,17 +102,19 @@
   (let ((parts (split-string line " " t)))
     (pcase (car parts)
       ("ready"
-       (unless (and (= (length parts) 3) (equal (nth 1 parts) "1")
+       (unless (and (= (length parts) 3) (member (nth 1 parts) '("1" "2"))
                     (> (quiver-win32--number (nth 2 parts)) 0)
                     (not (quiver-win32--worker-ready worker)))
          (error "Incompatible native helper protocol"))
        (setf (quiver-win32--worker-ready worker)
-             (quiver-win32--number (nth 2 parts)))
+             (quiver-win32--number (nth 2 parts))
+             (quiver-win32--worker-protocol worker)
+             (quiver-win32--number (nth 1 parts)))
        (when (eq (quiver-win32--worker-status worker) 'starting)
          (setf (quiver-win32--worker-status worker) 'ready
                (quiver-win32--worker-deadline worker) nil)))
-      ("drawn"
-       (unless (= (length parts) 9) (error "Invalid drawn reply"))
+      ((or "drawn" "presented")
+       (unless (= (length parts) 9) (error "Invalid native presentation reply"))
        (let ((serial (quiver-win32--number (nth 1 parts))))
          (when (> serial (quiver-win32--worker-serial worker))
            (error "Unexpected reply serial"))
@@ -121,7 +126,10 @@
                  (height (quiver-win32--number (nth 6 parts)))
                  (dpi (quiver-win32--number (nth 7 parts)))
                  (mapped (quiver-win32--number (nth 8 parts))))
-             (unless (and (eq (quiver-win32--worker-status worker) 'pending)
+             (unless (and (if (equal (car parts) "drawn")
+                              (eq (quiver-win32--worker-status worker) 'pending)
+                            (and (eql (quiver-win32--worker-protocol worker) 2)
+                                 (eq (quiver-win32--worker-status worker) 'drawn)))
                           (eq (car (quiver-win32--worker-key worker)) 'draw)
                           (eql hwnd (quiver-win32--worker-ready worker))
                           (> width 0) (> height 0) (> dpi 0)
@@ -198,13 +206,14 @@
                                       (quiver-win32--sentinel worker process event))))
       t)))
 
-(defun quiver-win32--draw-command (serial clip curves style flip-y)
-  "Encode SERIAL, CLIP, CURVES, STYLE and FLIP-Y without a shell."
+(defun quiver-win32--draw-command (serial clip curves style flip-y &optional application-focus)
+  "Encode SERIAL, CLIP, CURVES, STYLE and FLIP-Y without a shell.
+APPLICATION-FOCUS selects the opt-in version 2 foreground-process policy."
   (let ((numbers (append (mapcar #'round (append clip nil))
                          (append style nil) (list (if flip-y 1 0) (length curves))
                          (apply #'append (mapcar (lambda (curve) (append curve nil))
                                                 curves)))))
-    (concat "draw " (number-to-string serial) " "
+    (concat (if application-focus "draw-app " "draw ") (number-to-string serial) " "
             (mapconcat #'number-to-string numbers " ") "\n")))
 
 (defun quiver-win32--submit (worker key command)
@@ -220,13 +229,36 @@
                          (funcall command (quiver-win32--worker-serial worker)))
     :pending))
 
+(defun quiver-win32--focus-policy (worker application-focus)
+  "Set WORKER's APPLICATION-FOCUS policy, returning non-nil on change."
+  (unless (eq (quiver-win32--worker-application-focus worker) application-focus)
+    (setf (quiver-win32--worker-application-focus worker) application-focus)
+    t))
+
 (defun quiver-win32--update (worker clip curves style flip-y)
   "Submit CLIP, CURVES, STYLE and FLIP-Y to WORKER."
-  (if (or (zerop (length curves)) (zerop (aref style 3)))
-      (quiver-win32--hide worker)
-    (quiver-win32--submit
-     worker (list 'draw clip curves style flip-y)
-     (lambda (serial) (quiver-win32--draw-command serial clip curves style flip-y)))))
+  (let ((application-focus (quiver-win32--worker-application-focus worker)))
+    (cond
+     ((or (zerop (length curves)) (zerop (aref style 3)))
+      (quiver-win32--hide worker))
+     (application-focus
+      (quiver-win32--check worker)
+      ;; Wait for the capability handshake before sending the new command.
+      ;; The geometry watcher observes READY and queues another update.
+      (cond
+       ((not (quiver-win32--worker-protocol worker)) :pending)
+       ((< (quiver-win32--worker-protocol worker) 2)
+        (user-error "Rebuild the Windows helper with M-x quiver-build-native for visible frame scope"))
+       (t
+        (quiver-win32--submit
+         worker (list 'draw clip curves style flip-y t)
+         (lambda (serial)
+           (quiver-win32--draw-command serial clip curves style flip-y t))))))
+     (t
+      (quiver-win32--submit
+       worker (list 'draw clip curves style flip-y nil)
+       (lambda (serial)
+         (quiver-win32--draw-command serial clip curves style flip-y)))))))
 
 (defun quiver-win32--hide (worker)
   "Hide WORKER's surface without replacing its process."
@@ -239,6 +271,8 @@
                              (process-id (quiver-win32--worker-process worker)))
                 :status (quiver-win32--worker-status worker)
                 :serial (quiver-win32--worker-serial worker)
+                :protocol (quiver-win32--worker-protocol worker)
+                :application-focus (quiver-win32--worker-application-focus worker)
                 :failure (quiver-win32--worker-failure worker))
           (quiver-win32--worker-info worker)))
 
@@ -257,6 +291,8 @@
      :bind (lambda (frame) (quiver-win32--bind worker frame))
      :update (lambda (clip curves style flip-y)
                (quiver-win32--update worker clip curves style flip-y))
+     :focus-policy (lambda (application-focus)
+                     (quiver-win32--focus-policy worker application-focus))
      :hide (lambda () (quiver-win32--hide worker))
      :clear (lambda () (quiver-win32--clear worker))
      :inspect (lambda () (quiver-win32--inspect worker))
