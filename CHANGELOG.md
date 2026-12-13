@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.5.0
+
+### Multiple visible windows
+
+- Opt in with `(setq quiver-window-scope 'visible)` to annotate the
+  independent editing points of managed ordinary splits in the selected,
+  focused frame, including two views of the same document.
+- Selected-window scope remains the default. GUI hover remains limited
+  to the selected window; combined activation follows point in the
+  other splits. Terminal frames use point and highlighting.
+- Window-scoped semantic controllers, markers, highlights, drawing
+  sessions, timers and cancellation, with a shared document cache.
+  Independent native recovery reuses the accepted semantic result
+  without querying the provider again or retiring sibling drawings.
+- Manual drawing retains its replace-all behavior and takes precedence
+  over automatic native drawing. Automatic annotations retain fallback
+  highlights and can resume after the manual drawing clears.
+- Programmatic scrolling reconciles semantic bindings. X11 focus handling
+  distinguishes transient input grabs from genuine application switches.
+  A single scoped activity watch reconciles missed focus notifications
+  without querying providers during unchanged focused ticks.
+
+### Native rendering
+
+- Independent clipped CoreAnimation layer trees on macOS NS, XCB child
+  surfaces and compositor workers on Linux X11, GTK draw-after bindings
+  on native Wayland/PGTK, and persistent workers on Windows.
+- On composited X11, solid binary strokes use the independent root-sibling
+  helper when available, avoiding the shaped-child repaint corruption
+  observed under Picom. Binary coverage and the compositor-free shaped
+  child remain available. Alpha worker failure can fall back to a solid
+  sibling without disturbing the other drawing.
+- NS native state inspection detects lost attachment and changed backing
+  geometry. Native module cleanup is scoped to the owning handle.
+
+### Upgrading
+
+The private macOS NS, X11 and PGTK module interfaces have changed.
+Update the Lisp package, run `M-x quiver-build-native`, wait for successful
+compilation, and restart Emacs. Rebuild the optional X11 compositor
+helper as part of the same build. On Windows clear active arrows before
+rebuilding the helper; its wire protocol is unchanged. No compiler runs
+automatically. An unavailable or incompatible native renderer continues
+to use semantic highlights. Existing provider interfaces and the Emacs
+30.1 minimum version are unchanged.
+
+### Validation and limits
+
+The integrated feature passed [all 17 CI jobs](https://github.com/vidjuheffex/quiver/actions/runs/49093752336)
+before release preparation. The real X11 GUI lab covers uncomposited
+binary, composited binary, alpha and compositor-free fallback, including
+same-document split ownership, physical clicks, scope switches, genuine
+application focus loss/return, cache reuse and window deletion.
+The Wayland matrix exercises simultaneous semantic drawings on Weston,
+Mutter and KWin, integer and fractional scaling, scrolling, native
+binding loss and independent recovery; the existing live mixed-DPI test
+also passes. The Windows semantic split suite passes at real 100%, 125%
+and 150% scaling, including termination and recovery of an unselected
+split's worker while its sibling retains the same native window and
+acknowledged drawing.
+
+macOS CI exercises the production CoreAnimation layer updater and opaque
+module handle ABI in headless tests. Real graphical NS attachment, pixels
+and input still require the desktop smoke in `make ns-gui-smoke`.
+The Linux desktop labs use nested or virtual software-rendered displays;
+Windows uses native Emacs 30.2 x64 on Windows Server 2025. These checks
+do not establish coverage of every physical desktop, compositor or DPI
+configuration. Visible-window scope is limited to one selected frame;
+cross-document arrows, arrows spanning split boundaries and simultaneous
+top-level frames remain outside this release.
+
 ## 0.4.0
 
 - Native Windows arrows using a standalone Win32 layered-window helper,

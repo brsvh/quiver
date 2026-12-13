@@ -111,6 +111,10 @@
         :command this-command
         :tracking track-mouse
         :generation quiver--workspace-generation
+        :controller-count (length quiver--controllers)
+        :session-count (length quiver--sessions)
+        :focus-watch quiver--focus-watch-state
+        :focus-watch-timer (timerp quiver--focus-watch-timer)
         :windows
         (mapcar
          (lambda (entry)
@@ -506,13 +510,15 @@
             (t (error "External focus client did not map")))))
         ('focus-cleared
          ;; An actual switch to another X client must still retire every
-         ;; automatic surface, not merely hide it or keep the focus timer.
+         ;; automatic surface, not merely hide it. The focus watch must
+         ;; remain live to detect a missed return notification.
          (cond
           ((and (not (frame-focus-state quiver-multi-frame))
                 (not (quiver--x11-active-client-p quiver-multi-frame))
                 (null quiver--controllers)
                 (null quiver--sessions)
-                (not quiver--focus-recheck-timer)
+                (timerp quiver--focus-watch-timer)
+                (equal quiver--focus-watch-state (cons quiver-multi-frame nil))
                 (cl-every (lambda (id) (not (quiver-multi-window-exists-p id)))
                           quiver-multi-pre-focus-ids))
            (quiver-multi-log "Genuine X11 application focus loss retired both semantic drawings")

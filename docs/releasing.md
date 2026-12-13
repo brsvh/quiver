@@ -5,7 +5,8 @@
 - [ ] Review all changes as the human maintainer, including the AI-assisted source.
 - [ ] Ensure all CI jobs are green, including actual archive build/install and package-lint checks.
 - [ ] Review checkdoc and package-lint warnings; fix or explain relevant issues.
-- [ ] Smoke-test Eglot, Emacs Lisp, point/hover, window transitions and native rebuild in graphical macOS Emacs. The headless CI build is not a GUI test.
+- [ ] Smoke-test Eglot, Emacs Lisp, point/hover, window transitions and native rebuild in graphical macOS Emacs. For 0.5.0, run `make ns-gui-smoke`, including both real reference clicks and F8 stage transitions. The headless CI layer and handle tests are not a GUI test.
+- [ ] Verify the end-to-end visible-window suite on X11, Wayland and Windows, including independent recovery and cleanup. For 0.5.0 the feature integration passed [all 17 CI jobs](https://github.com/vidjuheffex/quiver/actions/runs/49093752336); recheck the release commit.
 - [ ] Verify all three native Windows GUI lanes, including the installed build and worker-loss recovery. Where available, smoke-test on a physical Windows desktop; CI uses Windows Server 2025 with native Emacs 30.2 x64.
 - [ ] Capture a real demo GIF or screenshot and add it to the README.
 - [ ] Confirm version in quiver.el and CHANGELOG.md.

@@ -126,7 +126,8 @@ can use it to identify a connection or a semantic revision.")
   "Alist of live window identities and their semantic controllers.")
 (defvar quiver--managed-buffers nil)
 (defvar quiver--observe-timer nil)
-(defvar quiver--focus-recheck-timer nil)
+(defvar quiver--focus-watch-timer nil)
+(defvar quiver--focus-watch-state nil)
 (defvar quiver--hover-timer nil)
 (defvar quiver--hover-interval nil)
 (defvar quiver--hover-owner nil)
@@ -708,38 +709,53 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
           (setf (quiver--controller-timer next)
                 (quiver--schedule-request next)))))))
 
-(defun quiver--cancel-focus-recheck ()
-  "Cancel the deferred X11 focus reconciliation."
-  (when (timerp quiver--focus-recheck-timer)
-    (cancel-timer quiver--focus-recheck-timer))
-  (setq quiver--focus-recheck-timer nil))
-
-(defun quiver--focus-recheck ()
-  "Reconcile a previously ambiguous X11 focus transition."
-  (setq quiver--focus-recheck-timer nil)
-  (when quiver--managed-buffers
-    (quiver--observe)))
-
-(defun quiver--sync-focus-recheck ()
-  "Recheck only while X11 focus events and the WM active client disagree.
-The WM property can settle after a focus notification.  A single
-coalesced timer observes that transition even if no further input
-arrives.  There is no focus polling in ordinary steady state."
+(defun quiver--x11-focus-snapshot ()
+  "Return the selected X11 frame and its effective activity, if relevant.
+Watch only a frame displaying a managed document, even while unfocused
+or minimized, so a missed focus notification cannot strand controllers."
   (let ((frame (selected-frame)))
-    (if (and quiver--controllers
-             (not (active-minibuffer-window))
-             (frame-live-p frame)
-             (eq (window-system frame) 'x)
-             (eq (frame-visible-p frame) t)
-             (not (frame-focus-state frame))
-             (quiver--x11-active-client-p frame))
-        (unless (timerp quiver--focus-recheck-timer)
-          (setq quiver--focus-recheck-timer
-                (run-at-time .2 nil #'quiver--focus-recheck)))
-      (quiver--cancel-focus-recheck))))
+    (when (and quiver--managed-buffers
+               (frame-live-p frame)
+               (eq (window-system frame) 'x)
+               (cl-some (lambda (window)
+                          (memq (window-buffer window) quiver--managed-buffers))
+                        (window-list frame 'never)))
+      (cons frame (and (quiver--frame-active-p frame) t)))))
+
+(defun quiver--cancel-focus-watch ()
+  "Stop watching X11 focus and forget the last observed state."
+  (when (timerp quiver--focus-watch-timer)
+    (cancel-timer quiver--focus-watch-timer))
+  (setq quiver--focus-watch-timer nil quiver--focus-watch-state nil))
+
+(defun quiver--focus-watch-tick ()
+  "Reconcile X11 activity only when it differs from the last observation.
+Native focus notifications and WM property changes need not arrive in
+the same order, and an expected focus notification can be missed.
+Ordinary focused ticks do not snapshot bindings or query providers."
+  (when quiver--focus-watch-timer
+    (let ((state (quiver--x11-focus-snapshot)))
+      (when (or (not (equal state quiver--focus-watch-state))
+                (and state (not (cdr state)) quiver--controllers))
+        (quiver--observe)))))
+
+(defun quiver--sync-focus-watch ()
+  "Capture current X11 activity and maintain one low-frequency watch.
+Focus hooks remain the immediate path.  This watch catches missed
+transitions, including focus return after the last controller retired."
+  (if-let* ((state (quiver--x11-focus-snapshot)))
+      (progn
+        (setq quiver--focus-watch-state state)
+        (unless (timerp quiver--focus-watch-timer)
+          (setq quiver--focus-watch-timer
+                (run-at-time .5 .5 #'quiver--focus-watch-tick))))
+    (quiver--cancel-focus-watch)))
 
 (defun quiver--observe (&rest _)
   "Reconcile eligible window queries; leave geometry to the renderer."
+  ;; Capture before reconciliation: a transition during renderer work
+  ;; must not be recorded as already observed.
+  (quiver--sync-focus-watch)
   (quiver--hover-sync)
   (let ((queries (delq nil
                        (mapcar (lambda (window)
@@ -758,8 +774,7 @@ arrives.  There is no focus polling in ordinary steady state."
         ;; Cancellation may have invoked a provider callback or changed
         ;; window state.  Revalidate before installing a replacement.
         (when-let* ((query (quiver--snapshot (car entry))))
-          (quiver--start-controller query)))))
-  (quiver--sync-focus-recheck))
+          (quiver--start-controller query))))))
 
 (defun quiver--schedule-observe (&rest _)
   "Observe window and scroll changes outside redisplay hooks."
@@ -814,7 +829,7 @@ arrives.  There is no focus polling in ordinary steady state."
       (quiver--schedule-observe)
     (remove-hook 'post-command-hook #'quiver--post-command)
     (quiver--hover-stop)
-    (quiver--cancel-focus-recheck)
+    (quiver--cancel-focus-watch)
     (remove-hook 'after-save-hook #'quiver--file-saved)
     (remove-hook 'window-state-change-functions #'quiver--schedule-observe)
     (remove-hook 'window-scroll-functions #'quiver--schedule-observe)

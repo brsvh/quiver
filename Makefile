@@ -29,7 +29,7 @@ native-smoke:
 	QUIVER_NS_LAYER_TEST=1 $(MAKE) all
 	"$(EMACS)" -Q --batch -L . -l tests/quiver-ns-native-test.el -f ert-run-tests-batch-and-exit
 
-# Run in a real graphical NS Emacs; advance the visual test with M-x.
+# Run in a real graphical NS Emacs; advance the visual test with F8.
 ns-gui-smoke: all
 	"$(EMACS)" -Q -L . -l tests/quiver-ns-gui-smoke.el
 

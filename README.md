@@ -2,7 +2,7 @@
 
 Quiver draws DrRacket-style arrows between definitions and their references directly over ordinary Emacs source buffers. It uses actual binding identities and semantic locations, rather than matching identifier names. Move point onto a binding or hover over one to see its connections.
 
-The macOS renderer draws transparent CoreAnimation vector paths without modifying source text or undo history. No patched Emacs or external window is required. A highlighting-only fallback works when native rendering is unavailable.
+Quiver draws without modifying source text or undo history and does not require a patched Emacs. A highlighting-only fallback works when native rendering is unavailable. Version 0.5.0 adds independent semantic annotations across visible splits, including different bindings in two views of the same buffer. See [multiple visible windows](#multiple-visible-windows) to opt in.
 
 | Provider | Requirement |
 | --- | --- |
@@ -76,6 +76,14 @@ or coordinate systems. Use `M-x quiver-lsp-mode-diagnostics` to check eligibilit
 
 ### Native renderer (optional)
 
+**Upgrading from 0.4.x:** the macOS NS, Linux X11 and Wayland/PGTK
+native module ABI changed in 0.5.0. After updating the Lisp package,
+run `M-x quiver-build-native` and restart Emacs when the build succeeds.
+Rebuild the optional X11 compositor helper with the same command.
+On Windows clear active arrows before rebuilding the helper; the helper
+protocol is unchanged and a restart is not required for the executable.
+The selected-window default and existing provider hooks are unchanged.
+
 On macOS, install the Xcode command-line tools. On Debian/Ubuntu Linux,
 install the development packages for your Emacs build:
 
@@ -110,9 +118,10 @@ On unsupported window systems or without a built renderer, the Lisp
 package and highlighting still work.
 No compiler is invoked automatically on installation, startup or Eglot activation.
 
-### Smooth Linux X11 arrows (optional)
+### Composited Linux X11 arrows (optional)
 
-For per-pixel opacity and antialiasing, additionally install
+For reliable solid rendering on composited X11, or per-pixel opacity
+and antialiasing, additionally install
 `libx11-dev libxext-dev libxrender-dev libxfixes-dev libxdamage-dev`,
 then run `M-x quiver-build-native` again. The same build command produces
 the native shaped module and the optional standalone C/Cairo helper. No
@@ -125,10 +134,12 @@ Python or external language server is needed for the helper itself.
 The default is `binary`, which preserves solid stroke coverage. With a compositor and the helper installed, it uses a separate root sibling to avoid parent repaint corruption. Without them it uses a shaped child.
 Both sibling modes require a running compositor and a suitable ARGB visual.
 If the helper is missing, exits, or does not acknowledge a command, Quiver
-falls back to binary coverage, using a sibling if possible or the shaped child otherwise. `M-x quiver-renderer-diagnostics` reports
-the actual opacity mode. The alpha implementation has been tested under
-Xvfb/Openbox/Picom; other window managers and compositors remain to be
-validated. Set the option back to `binary` if your setup misbehaves.
+falls back to binary coverage, using a sibling if possible or the shaped
+child otherwise. `M-x quiver-renderer-diagnostics` reports the actual opacity
+mode. The composited paths have been tested under Xvfb/Openbox/Picom;
+other window managers and compositors remain to be validated. The
+shaped-child fallback can still exhibit repaint artifacts on some
+composited ARGB parents without the helper.
 
 
 ### Manual checkout
@@ -365,7 +376,15 @@ Both LSP adapters share `quiver-lsp.el`: capability-based request selection, ref
 
 ## Status and limitations
 
-Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Wayland/PGTK. The macOS renderer, semantic demos, Python/Eglot integration and Emacs 31 Lisp provider have been exercised in a desktop Emacs session. The ERT suite includes real Lisp scope tests (skipped without elisp-scope), plus a real lsp-mode stdio integration test. See GitHub Actions for current automated test and build results.
+Quiver supports native graphical rendering on macOS NS, Linux X11,
+Linux Wayland/PGTK and native Windows Emacs. The integrated 0.5.0 feature
+passed [all 17 CI jobs](https://github.com/vidjuheffex/quiver/actions/runs/49093752336)
+before release preparation, including real simultaneous semantic drawings
+on the Linux and Windows GUI labs. macOS CI verifies independent native
+layer trees and module handles; the new graphical NS split smoke remains
+a desktop maintainer check. The ERT suite includes real Lisp scope tests
+(skipped without elisp-scope), plus a real lsp-mode stdio integration test.
+See GitHub Actions for the current automated test and build results.
 
 - Automatic annotations are limited to the selected frame, with selected-window scope by default and opt-in visible-window scope. Each arrow stays in one window and document; no cross-window or cross-file arrows. Automatic annotations clear on known graphical focus loss or minibuffer activation. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
@@ -377,7 +396,17 @@ Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Way
 - Windows uses an owned, click-through layered window with GDI+ antialiasing and a persistent helper for the active drawing session. GUI CI validates native Emacs 30.2 x64 on Windows Server 2025 at 100%, 125%, and 150% scaling, including installed-renderer input, worker reuse, and automatic recovery after worker termination. The direct probe also passes window lifecycle checks at 100% and live scale changes on one display. Actual mixed-monitor moves, installed-controller recovery during live DPI transitions, native ARM64, and other Windows/Emacs GUI configurations remain unverified. See the [Windows development lab](docs/windows-development.md).
 - Native Wayland uses GTK 3 and a uniquely identified EmacsFixed widget. Nested CI validates Weston on Emacs 30.1 and 31.1 at scales 1 and 2, Mutter and KWin on Emacs 30.1, KWin at 150%, and live Mutter 1x/2x frame moves. Non-Wayland PGTK displays, child frames and ambiguous widget hierarchies are rejected; semantic mode falls back to highlights when attachment or updates fail. Full desktop shells, hardware rendering, mixed fractional/integer monitors and ordinary non-fullscreen resize/move behavior remain outside the validated matrix.
 
-For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.
+For GUI lifecycle testing, use visible-window scope and open the same
+source buffer in two splits at different bindings. Switch selection,
+replace one split with a different buffer, and delete a split while a
+semantic request is pending. The eligible sibling should retain its
+drawing. Switch to another GUI frame, focus another application, enter
+and leave the minibuffer, and close the frame showing arrows. Ineligible
+automatic annotations should clear and eligible bindings should resume.
+Batch tests cover controller transitions; the X11 GUI lab also verifies
+real application focus changes, and the Linux/Windows labs exercise
+physical input and independent native lifecycle. Run the graphical NS
+smoke for real macOS split-window validation.
 
 See the implementation for the renderer, controller, provider and native module contracts. Quiver is language-agnostic when using either LSP adapter: the accuracy of arrows depends on the server's definition and occurrence responses.
 
