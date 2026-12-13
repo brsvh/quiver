@@ -104,7 +104,8 @@ Lanes compress when the window has insufficient room."
   start end)
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
-  window buffer source targets renderer selected-only calibration last-geometry last-error)
+  window buffer source targets renderer selected-only calibration last-geometry last-error
+  geometry-key geometry-timer)
 
 ;; Milestone 1 deliberately has one active overlay at a time.  The session owns
 ;; a window (not merely a buffer), so split windows have unambiguous geometry.
@@ -520,6 +521,26 @@ A delayed callback for EXPECTED must not touch a replacement session."
              (not (timerp quiver--timer)))
     (setq quiver--timer (run-at-time 0.05 nil #'quiver--refresh quiver--session))))
 
+(defun quiver--poll-geometry (expected)
+  "Queue a geometry pass if EXPECTED's native metrics have changed.
+Only the current session may request a refresh.  A renderer's optional
+geometry key is sampled on the Emacs thread, never from a GTK callback."
+  (when (eq expected quiver--session)
+    (when-let* ((renderer (quiver--session-renderer expected))
+                (read-key (quiver--renderer-geometry-key renderer)))
+      (let ((key (funcall read-key)))
+        (unless (equal key (quiver--session-geometry-key expected))
+          (setf (quiver--session-geometry-key expected) key)
+          (quiver--queue))))))
+
+(defun quiver--watch-geometry (session)
+  "Watch SESSION only when its renderer exposes independent geometry."
+  (when-let* ((renderer (quiver--session-renderer session))
+              (read-key (quiver--renderer-geometry-key renderer)))
+    (setf (quiver--session-geometry-key session) (funcall read-key)
+          (quiver--session-geometry-timer session)
+          (run-at-time 0.25 0.25 #'quiver--poll-geometry session))))
+
 (defun quiver--frame-deleted (frame)
   "Clear the renderer when its owning FRAME is deleted."
   (when (and quiver--session
@@ -558,6 +579,9 @@ A delayed callback for EXPECTED must not touch a replacement session."
     (remove-hook 'delete-frame-functions #'quiver--frame-deleted)
     (remove-hook 'kill-emacs-hook #'quiver-clear)
     (when session
+      (when (timerp (quiver--session-geometry-timer session))
+        (cancel-timer (quiver--session-geometry-timer session)))
+      (setf (quiver--session-geometry-timer session) nil)
       (let ((buffer (quiver--session-buffer session)))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer
@@ -603,6 +627,7 @@ Returns the session; `quiver-clear' releases it."
           ;; attachment is also cleared by the unwind-protect below.
           (funcall (quiver--renderer-bind renderer) frame)
           (quiver--install-hooks buffer)
+          (quiver--watch-geometry quiver--session)
           (quiver--queue)
           (setq ok t)
           quiver--session)

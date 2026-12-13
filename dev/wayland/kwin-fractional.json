@@ -1,0 +1,20 @@
+[
+  {
+    "name": "outputs",
+    "data": [
+      {
+        "connectorName": "X11-0",
+        "mode": {
+          "width": 2160,
+          "height": 1500,
+          "refreshRate": 60000
+        },
+        "scale": 1.5
+      }
+    ]
+  },
+  {
+    "name": "setups",
+    "data": []
+  }
+]

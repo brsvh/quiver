@@ -58,13 +58,13 @@
               (quiver-pgtk-test-log "Wayland GTK geometry: %S" info)
               (unless (and (plist-get info :wayland)
                            (plist-get info :translated)
-                           (= (plist-get info :scale) quiver-pgtk-test-scale)
+                           (= (plist-get info :scale) (ceiling quiver-pgtk-test-scale))
                            (= (plist-get info :top-width) 1440)
                            (= (plist-get info :top-height) 1000)
                            rect)
                 (error "Expected fullscreen frame at requested scale: %S" info))
               (setq quiver-pgtk-test-click
-                    (mapcar (lambda (p) (* p quiver-pgtk-test-scale))
+                    (mapcar (lambda (p) (round (* p quiver-pgtk-test-scale)))
                             (list (+ (plist-get info :origin-x) (car edges) (floor (+ (car rect) 2)))
                                   (+ (plist-get info :origin-y) (cadr edges)
                                      (floor (/ (+ (nth 1 rect) (nth 3 rect)) 2)))))))
@@ -103,8 +103,8 @@
   ;; The outer X capture can include the compositor's software cursor. Keep it at
   ;; the same position, away from the fixture and arrow, in all three
   ;; screenshots so mouse movement cannot masquerade as paint damage.
-  (quiver-pgtk-test-move-pointer (* 1300 quiver-pgtk-test-scale)
-                                 (* 900 quiver-pgtk-test-scale)))
+  (quiver-pgtk-test-move-pointer (round (* 1300 quiver-pgtk-test-scale))
+                                 (round (* 900 quiver-pgtk-test-scale))))
 
 (defun quiver-pgtk-test-hit-p ()
   (and (eq (selected-frame) quiver-pgtk-test-frame)
@@ -158,7 +158,7 @@
                       (not (getenv "DISPLAY"))
                       (getenv "WAYLAND_DISPLAY"))
            (error "Not a native Wayland PGTK process"))
-         (quiver-pgtk-test-log "Testing native Wayland on %s, Emacs %s, scale %d"
+         (quiver-pgtk-test-log "Testing native Wayland on %s, Emacs %s, scale %s"
                                quiver-pgtk-test-compositor emacs-version
                                quiver-pgtk-test-scale)
          (unless (and (eq (quiver--renderer-for-system 'pgtk) quiver--pgtk-renderer)
@@ -252,6 +252,7 @@
                       (list :root_x (plist-get info :origin-x)
                             :root_y (plist-get info :origin-y)
                             :scale (plist-get info :scale)
+                            :output_scale quiver-pgtk-test-scale
                             :clip clip :curve (car curves)
                             :style (quiver--style quiver-pgtk-test-frame))))))
          (redraw-frame quiver-pgtk-test-frame)
@@ -280,10 +281,16 @@
          (quiver-pgtk-test-shot "after")
          (when (plist-get (quiver-pgtk-inspect) :bound)
            (error "GTK widget not detached"))
-         ;; Same independent Cairo pixel verifier used for composited X11.
+         ;; Integer scales retain the exact existing Cairo comparison.
+         ;; Fractional output resamples GTK's integer buffer, so use a
+         ;; separately specified geometric/coverage and blend check.
          (quiver-pgtk-test-log "%s"
-           (quiver-pgtk-test-run "python3" "tests/quiver-x11-alpha-pixels.py"
-                                 quiver-pgtk-test-output))
+           (quiver-pgtk-test-run
+            "python3"
+            (if (= quiver-pgtk-test-scale (truncate quiver-pgtk-test-scale))
+                "tests/quiver-x11-alpha-pixels.py"
+              "tests/quiver-pgtk-fractional-pixels.py")
+            quiver-pgtk-test-output))
          (quiver-pgtk-test-log "Native Wayland alpha and input checks passed")
          ;; Keep the pixel fixture unchanged until after the comparison.
          ;; Add enough text to scroll both endpoints completely offscreen.
@@ -472,7 +479,7 @@
         ('semantic-cleared
          (quiver-pgtk-test-assert-cleared)
          (quiver-pgtk-test-log "Installed auto semantic renderer and mode cleanup passed")
-         (quiver-pgtk-test-log "Native Wayland PGTK integration passed (%s, Emacs %s, scale %d)"
+         (quiver-pgtk-test-log "Native Wayland PGTK integration passed (%s, Emacs %s, scale %s)"
                                quiver-pgtk-test-compositor emacs-version quiver-pgtk-test-scale)
          (kill-emacs 0)))
     (error

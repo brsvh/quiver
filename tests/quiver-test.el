@@ -138,6 +138,50 @@
           (should (eq quiver--timer timer)))
       (cancel-timer quiver--timer))))
 
+(ert-deftest quiver-geometry-watch-queues-only-changed-current-session ()
+  (let* ((key '(t t 800 600 1 0))
+         (renderer (quiver--renderer-create :name 'test :clear #'ignore
+                                            :geometry-key (lambda () key)))
+         (session (quiver--session-create :renderer renderer))
+         (retired (quiver--session-create :renderer renderer))
+         (quiver--session session)
+         (quiver--timer nil)
+         (queued 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'quiver--queue)
+                   (lambda (&rest _) (cl-incf queued))))
+          (quiver--watch-geometry session)
+          (should (timerp (quiver--session-geometry-timer session)))
+          (should (equal (quiver--session-geometry-key session) key))
+          (quiver--poll-geometry session)
+          (should (= queued 0))
+          ;; The logical dimensions are unchanged, but the backing scale is not.
+          (setq key '(t t 800 600 2 1))
+          (quiver--poll-geometry retired)
+          (should (= queued 0))
+          (quiver--poll-geometry session)
+          (should (= queued 1))
+          (quiver--poll-geometry session)
+          (should (= queued 1))
+          ;; Native invalidation can matter even if the dimensions and scale
+          ;; are unchanged by the time the main thread samples them again.
+          (setq key '(t t 800 600 2 2))
+          (quiver--poll-geometry session)
+          (should (= queued 2))
+          (quiver-clear)
+          (should-not (quiver--session-geometry-timer session))
+          (quiver--poll-geometry session)
+          (should (= queued 2)))
+      (quiver-clear))))
+
+(ert-deftest quiver-geometry-watch-is-opt-in ()
+  (let* ((renderer (quiver--renderer-create :name 'test :clear #'ignore))
+         (session (quiver--session-create :renderer renderer))
+         (quiver--session session))
+    (quiver--watch-geometry session)
+    (should-not (quiver--session-geometry-timer session))
+    (quiver-clear)))
+
 (ert-deftest quiver-renderer-manual-pinned-automatic-selected-only ()
   (save-window-excursion
     (with-temp-buffer

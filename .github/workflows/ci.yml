@@ -256,3 +256,47 @@ jobs:
           name: wayland-${{ matrix.compositor }}-evidence
           path: ${{ runner.temp }}/quiver-compositor/
           if-no-files-found: ignore
+
+  wayland-scaling:
+    name: PGTK / ${{ matrix.name }} (Emacs 30.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: KWin fractional 150%
+            compositor: kwin
+            scale: '1.5'
+            mode: smoke
+            artifact: kwin-fractional
+          - name: Mutter mixed DPI
+            compositor: mutter
+            scale: '1'
+            mode: mixed
+            artifact: mutter-mixed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the compositor lab
+        run: docker build --target lab-${{ matrix.compositor }} -f dev/wayland/Dockerfile -t quiver-scaling-ci .
+      - name: Exercise real output scaling
+        env:
+          COMPOSITOR: ${{ matrix.compositor }}
+          OUTPUT_SCALE: ${{ matrix.scale }}
+          LAB_MODE: ${{ matrix.mode }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/quiver-scaling"
+          chmod 777 "$RUNNER_TEMP/quiver-scaling"
+          docker run --init --rm -e QUIVER_PROBE_OUTPUT=/output \
+            -e QUIVER_WAYLAND_COMPOSITOR="$COMPOSITOR" -e QUIVER_WAYLAND_SCALE="$OUTPUT_SCALE" \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-scaling:/output" \
+            quiver-scaling-ci "$LAB_MODE"
+      - name: Save scaling evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: wayland-${{ matrix.artifact }}-evidence
+          path: ${{ runner.temp }}/quiver-scaling/
+          if-no-files-found: ignore

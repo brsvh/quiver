@@ -130,6 +130,48 @@ Motion, press and release run in separate event-loop turns. These tests are nest
 hardware-accelerated, GNOME Shell or Plasma session tests. The existing
 Weston Emacs 30/31 and 1x/2x matrix remains unchanged in scope.
 
+## Fractional scaling and mixed DPI
+
+The additional scaling matrix exercises KWin's real 150% output with
+GTK3's integer backing scale 2 and Mutter's two dummy monitors at 1x/2x.
+The fractional run preserves the complete native GUI suite, including
+physical input and lifecycle. Its independent Cairo reference checks
+stroke coverage, interior alpha blending, unchanged background outside
+a narrow resampling envelope and cleanup; integer output tests retain
+their existing exact pixel assertions.
+
+KWin's workspace may reset the initial command-line scale. The lab
+seeds KWin 6.3's native output configuration store in a fresh private
+XDG_CONFIG_HOME with a 150% scale for its single X11-0 output. It then
+requires the reported logical dimensions and integer backing scale
+before launching Emacs. This avoids the nested output-ID failure seen
+with kscreen-doctor and does not override GTK's scale.
+
+The mixed-DPI run moves the same fullscreen Emacs frame and live
+manual drawing session from the left monitor to the right monitor and
+back via Mutter's Super+Shift+Right/Left shortcuts. The test asserts
+actual GTK scale changes, new paint callbacks and clip geometry without
+manual refresh/rebinding after the move, plus visible arrow placement
+and cleanup on the two physical outputs. It does not set GDK_SCALE.
+PGTK sessions sample a cheap native geometry key while bound; a scale,
+allocation, mapping or native invalidation change queues the normal
+Lisp refresh. GTK still rejects outdated geometry rather than painting
+it at the new scale, and the watcher is cancelled when the session clears.
+Other backends do not start the watcher.
+
+```sh
+docker build --target lab-kwin -f dev/wayland/Dockerfile -t quiver-wayland:kwin .
+docker run --init --rm -e QUIVER_WAYLAND_SCALE=1.5 \
+  -v "$PWD:/checkout:ro" quiver-wayland:kwin smoke
+
+docker build --target lab-mutter -f dev/wayland/Dockerfile -t quiver-wayland:mutter .
+docker run --init --rm -v "$PWD:/checkout:ro" quiver-wayland:mutter mixed
+```
+
+These new cases require CI validation. Mixed fractional scales on two
+monitors, physical GPU/display hardware and non-fullscreen frame moves
+are not covered by this initial matrix.
+
 ### Startup diagnostics
 
 If the browser cannot connect, inspect the container instead of repeatedly

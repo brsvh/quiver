@@ -59,8 +59,11 @@ Return :unchanged for a skipped update, or non-nil for a changed surface.
 HIDE () makes the surface invisible without releasing its binding.
 CLEAR () releases all resources, including after a failed BIND.
 INSPECT () returns backend diagnostic information.
+Optional GEOMETRY-KEY () returns a comparable snapshot of native geometry
+and invalidation state.  A changed key requests a new Lisp geometry pass,
+even when the editor does not report a window resize.
 No operation may select a window, modify the buffer or intercept input."
-  name load bind update hide clear inspect)
+  name load bind update hide clear inspect geometry-key)
 
 (defun quiver--ns-load (frame directory)
   "Load the macOS module from DIRECTORY for FRAME, or signal an error."
@@ -175,13 +178,20 @@ title even if the widget is missing, ambiguous or not on Wayland."
       (when (frame-live-p frame)
         (set-frame-parameter frame 'title old-title)))))
 
+(defun quiver--pgtk-geometry-key ()
+  "Return GTK state that can change independently of Emacs window hooks."
+  (let ((info (quiver-pgtk-inspect)))
+    (mapcar (lambda (key) (plist-get info key))
+            '(:bound :mapped :width :height :scale :geometry-generation))))
+
 (defconst quiver--pgtk-renderer
   (quiver--renderer-create
    :name 'pgtk :load #'quiver--pgtk-load :bind #'quiver--pgtk-bind
    :update (lambda (&rest args) (apply #'quiver-pgtk-update args))
    :hide (lambda () (quiver-pgtk-hide))
    :clear (lambda () (quiver-pgtk-clear))
-   :inspect (lambda () (quiver-pgtk-inspect)))
+   :inspect (lambda () (quiver-pgtk-inspect))
+   :geometry-key #'quiver--pgtk-geometry-key)
   "Native GTK draw-after adapter for Wayland.")
 
 (defvar quiver--renderers (list (cons 'ns quiver--ns-renderer)

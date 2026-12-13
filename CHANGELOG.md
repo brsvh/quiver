@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Refresh native PGTK geometry when GTK's backing scale changes even if
+  the Emacs window's logical dimensions do not. The session-scoped
+  geometry watcher also handles native invalidation and is cancelled
+  during cleanup.
+
 ## 0.3.0
 
 - Native Wayland/PGTK arrows with Cairo antialiasing and opacity in GTK's

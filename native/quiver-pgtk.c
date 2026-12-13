@@ -21,12 +21,12 @@ int plugin_is_GPL_compatible;
 
 static GtkWidget *widget;
 static GThread *owner_thread;
-static gulong draw_handler, resize_handler, unmap_handler, destroy_handler;
+static gulong draw_handler, resize_handler, unmap_handler, destroy_handler, scale_handler;
 static double clip[4], curves[MAX_CURVES][8], style[5];
 static ptrdiff_t count;
 static bool active, flip_y;
 static int bound_width, bound_height, bound_scale;
-static intmax_t paints, callbacks;
+static intmax_t paints, callbacks, geometry_generation;
 
 static bool pending(emacs_env *env)
 {
@@ -136,6 +136,7 @@ static gboolean draw_after(GtkWidget *w, cairo_t *cr, gpointer unused)
         gtk_widget_get_allocated_height(w)!=bound_height ||
         gtk_widget_get_scale_factor(w)!=bound_scale) {
         active=false;
+        ++geometry_generation;
         return FALSE;
     }
     cairo_save(cr);
@@ -162,17 +163,33 @@ static void invalidate(GtkWidget *w)
     }
 }
 
+/* Geometry changes are asynchronous relative to Lisp.  Preserve a
+   generation even if the widget changes and changes back between
+   samples.  Never invoke Lisp from a GTK signal callback. */
+static void invalidate_geometry(GtkWidget *w)
+{
+    ++geometry_generation;
+    invalidate(w);
+}
+
 static void on_resize(GtkWidget *w,GtkAllocation *allocation,gpointer unused)
 {
     (void)unused;
-    if (allocation->width!=bound_width || allocation->height!=bound_height)
-        invalidate(w);
+    if (active && (allocation->width!=bound_width || allocation->height!=bound_height))
+        invalidate_geometry(w);
+}
+
+static void on_scale(GtkWidget *w,GParamSpec *property,gpointer unused)
+{
+    (void)property;(void)unused;
+    if (active && gtk_widget_get_scale_factor(w)!=bound_scale)
+        invalidate_geometry(w);
 }
 
 static void on_unmap(GtkWidget *w,gpointer unused)
 {
     (void)unused;
-    invalidate(w);
+    if (active) invalidate_geometry(w);
 }
 
 static void detach(void)
@@ -186,9 +203,10 @@ static void detach(void)
     g_signal_handler_disconnect(w,resize_handler);
     g_signal_handler_disconnect(w,unmap_handler);
     g_signal_handler_disconnect(w,destroy_handler);
+    g_signal_handler_disconnect(w,scale_handler);
     g_object_remove_weak_pointer(G_OBJECT(w),(gpointer*)&widget);
     widget=NULL;
-    draw_handler=resize_handler=unmap_handler=destroy_handler=0;
+    draw_handler=resize_handler=unmap_handler=destroy_handler=scale_handler=0;
     if (!gtk_widget_in_destruction(w) && gtk_widget_get_mapped(w))
         gtk_widget_queue_draw(w);
 }
@@ -216,7 +234,8 @@ static emacs_value bind_widget(emacs_env *env,ptrdiff_t n,emacs_value *args,void
     resize_handler=g_signal_connect_after(widget,"size-allocate",G_CALLBACK(on_resize),NULL);
     unmap_handler=g_signal_connect(widget,"unmap",G_CALLBACK(on_unmap),NULL);
     destroy_handler=g_signal_connect(widget,"destroy",G_CALLBACK(on_destroy),NULL);
-    paints=callbacks=0;
+    scale_handler=g_signal_connect_after(widget,"notify::scale-factor",G_CALLBACK(on_scale),NULL);
+    paints=callbacks=geometry_generation=0;
     return env->intern(env,"t");
 }
 
@@ -306,6 +325,8 @@ static emacs_value inspect(emacs_env *env,ptrdiff_t n,emacs_value *args,void *da
     emacs_value info[]={
         env->intern(env,":bound"),env->intern(env,widget?"t":"nil"),
         env->intern(env,":active"),env->intern(env,active&&widget?"t":"nil"),
+        env->intern(env,":mapped"),env->intern(env,widget&&gtk_widget_get_mapped(widget)?"t":"nil"),
+        env->intern(env,":geometry-generation"),env->make_integer(env,geometry_generation),
         env->intern(env,":wayland"),env->intern(env,widget?"t":"nil"),
         env->intern(env,":translated"),env->intern(env,translated?"t":"nil"),
         env->intern(env,":origin-x"),env->make_integer(env,x),
