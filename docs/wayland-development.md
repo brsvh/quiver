@@ -223,3 +223,24 @@ X display (reproduced independently with Xvfb). Startup now verifies the
 RFB greeting on IPv4 loopback before starting websockify, checks the HTTP
 endpoint, and monitors VNC alongside Weston and Emacs. A successful browser
 startup logs `VNC RFB handshake ready on 127.0.0.1:5900` before HTTP readiness.
+
+## Independent split drawing
+
+The native PGTK module now exposes opaque per-drawing handles. Each handle
+owns its own weak reference to EmacsFixed, GTK signal connections, clip,
+curve cache, geometry invalidation generation and paint counters. Multiple
+handlers may draw into the same widget, but each uses a separate saved,
+clipped Cairo context. No new window, input region, backing-store write,
+or compositor-specific protocol is introduced. Clearing one handle leaves
+the other handles attached. A retired handle's GTK cleanup is deferred to
+the GUI main context if it is reclaimed by Lisp GC without explicit clear.
+Rebuild with `M-x quiver-build-native` and restart Emacs after upgrading
+from the singleton module ABI.
+
+The existing single-output test now includes two simultaneously drawn
+splits with independent style and scroll changes, physical clicks through
+both surfaces, per-clip Cairo reference checks, targeted detachment and
+final cleanup. It runs in the same Weston, Mutter, KWin and real 150%
+output environments as the existing integration test. Full CI is required
+to validate the new simultaneous path. Public multi-window activation is
+not enabled yet.

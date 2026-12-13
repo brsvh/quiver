@@ -95,3 +95,18 @@ The composited path now shares the root-sibling helper in either binary
 or alpha mode. The solid mode preserves the existing binary coverage
 threshold, and a shaped child remains available without the helper or
 compositor. This changes native placement, not the user's stroke mode.
+
+### Native Wayland backend migration
+
+PGTK now uses an opaque handle for each drawing. Each handle owns its
+clip, cached curves, geometry generation, weak widget pointer and GTK
+signal connections; callbacks receive their exact owning handle. Several
+nonoverlapping clips may paint in the same EmacsFixed draw-after phase.
+Explicit clear disconnects only that handle, and the GC backstop retires
+abandoned state before scheduling GUI-thread cleanup. Existing Wayland
+and mixed-DPI fixtures use instance inspection and still test independent
+widget destruction and real binding loss. The single-output integration
+suite additionally exercises simultaneous splits with pixel, physical
+input, independent style, scroll and targeted-clear checks. Rebuild the
+PGTK module and restart Emacs for the new private ABI. Public semantic
+activation remains selected-window-only until the policy migration.

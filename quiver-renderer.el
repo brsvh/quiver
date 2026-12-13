@@ -41,11 +41,12 @@
 (declare-function quiver-x11-clear "quiver-x11-native" (handle))
 (declare-function quiver-x11-inspect "quiver-x11-native" (handle))
 
-(declare-function quiver-pgtk-bind "quiver-pgtk-native" (title))
-(declare-function quiver-pgtk-update "quiver-pgtk-native" (clip curves style flip-y))
-(declare-function quiver-pgtk-hide "quiver-pgtk-native" ())
-(declare-function quiver-pgtk-clear "quiver-pgtk-native" ())
-(declare-function quiver-pgtk-inspect "quiver-pgtk-native" ())
+(declare-function quiver-pgtk-create "quiver-pgtk-native" ())
+(declare-function quiver-pgtk-bind "quiver-pgtk-native" (handle title))
+(declare-function quiver-pgtk-update "quiver-pgtk-native" (handle clip curves style flip-y))
+(declare-function quiver-pgtk-hide "quiver-pgtk-native" (handle))
+(declare-function quiver-pgtk-clear "quiver-pgtk-native" (handle))
+(declare-function quiver-pgtk-inspect "quiver-pgtk-native" (handle))
 
 (cl-defstruct (quiver--renderer (:constructor quiver--renderer-create))
   "Platform drawing operations, called on the Emacs main thread.
@@ -179,12 +180,12 @@ its original title.  The module keeps only a weak reference to the native view."
       (unless (file-exists-p file)
         (user-error "PGTK module not built: run M-x quiver-build-native"))
       (module-load file)))
-  (unless (cl-every #'fboundp '(quiver-pgtk-bind quiver-pgtk-update
+  (unless (cl-every #'fboundp '(quiver-pgtk-create quiver-pgtk-bind quiver-pgtk-update
                               quiver-pgtk-hide quiver-pgtk-clear quiver-pgtk-inspect))
     (user-error "Old PGTK module loaded: rebuild and restart Emacs")))
 
-(defun quiver--pgtk-bind (frame)
-  "Attach to FRAME's uniquely identified GTK widget.
+(defun quiver--pgtk-bind (handle frame)
+  "Attach HANDLE to FRAME's uniquely identified GTK widget.
 The native module verifies the actual GDK Wayland display.  Restore the
 title even if the widget is missing, ambiguous or not on Wayland."
   (when (frame-parent frame)
@@ -195,27 +196,43 @@ title even if the widget is missing, ambiguous or not on Wayland."
     (unwind-protect
         (progn
           (set-frame-parameter frame 'title token)
-          (quiver-pgtk-bind token))
+          (quiver-pgtk-bind handle token))
       (when (frame-live-p frame)
         (set-frame-parameter frame 'title old-title)))))
 
-(defun quiver--pgtk-geometry-key ()
-  "Return GTK state that can change independently of Emacs window hooks."
-  (let ((info (quiver-pgtk-inspect)))
+(defun quiver--pgtk-geometry-key (handle)
+  "Return HANDLE's GTK state that can change independently of window hooks."
+  (let ((info (quiver-pgtk-inspect handle)))
     (unless (plist-get info :bound)
       (error "Quiver PGTK: lost native widget"))
     (mapcar (lambda (key) (plist-get info key))
             '(:bound :mapped :width :height :scale :geometry-generation))))
 
+(defun quiver--pgtk-instantiate (_frame)
+  "Return a private operation set with its own GTK signal bindings."
+  (let (handle)
+    (quiver--renderer-create
+     :name 'pgtk
+     :bind (lambda (frame)
+             (unless handle (setq handle (quiver-pgtk-create)))
+             (quiver--pgtk-bind handle frame))
+     :update (lambda (&rest args) (apply #'quiver-pgtk-update handle args))
+     :hide (lambda () (when handle (quiver-pgtk-hide handle)))
+     :clear (lambda ()
+              (when handle
+                (unwind-protect (quiver-pgtk-clear handle)
+                  (setq handle nil))))
+     :inspect (lambda ()
+                (if handle (quiver-pgtk-inspect handle)
+                  '(:bound nil :active nil :mapped nil)))
+     :geometry-key (lambda ()
+                     (unless handle (error "Quiver PGTK: lost native handle"))
+                     (quiver--pgtk-geometry-key handle)))))
+
 (defconst quiver--pgtk-renderer
   (quiver--renderer-create
-   :name 'pgtk :load #'quiver--pgtk-load :bind #'quiver--pgtk-bind
-   :update (lambda (&rest args) (apply #'quiver-pgtk-update args))
-   :hide (lambda () (quiver-pgtk-hide))
-   :clear (lambda () (quiver-pgtk-clear))
-   :inspect (lambda () (quiver-pgtk-inspect))
-   :geometry-key #'quiver--pgtk-geometry-key)
-  "Native GTK draw-after adapter for Wayland.")
+   :name 'pgtk :load #'quiver--pgtk-load :instantiate #'quiver--pgtk-instantiate)
+  "Factory for independent GTK draw-after surfaces on Wayland.")
 
 (declare-function quiver-win32--load "quiver-win32" (frame directory))
 (declare-function quiver-win32--instantiate "quiver-win32" (frame))

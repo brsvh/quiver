@@ -19,14 +19,17 @@ int plugin_is_GPL_compatible;
 
 #define MAX_CURVES 100
 
-static GtkWidget *widget;
-static GThread *owner_thread;
-static gulong draw_handler, resize_handler, unmap_handler, destroy_handler, scale_handler;
-static double clip[4], curves[MAX_CURVES][8], style[5];
-static ptrdiff_t count;
-static bool active, flip_y;
-static int bound_width, bound_height, bound_scale;
-static intmax_t paints, callbacks, geometry_generation;
+typedef struct {
+    GtkWidget *widget;
+    GThread *owner_thread;
+    gulong draw_handler, resize_handler, unmap_handler, destroy_handler, scale_handler;
+    double clip[4], curves[MAX_CURVES][8], style[5];
+    ptrdiff_t count;
+    bool active, flip_y;
+    int bound_width, bound_height, bound_scale;
+    intmax_t paints, callbacks, geometry_generation;
+    bool retired;
+} Surface;
 
 static bool pending(emacs_env *env)
 {
@@ -44,9 +47,9 @@ static emacs_value fail(emacs_env *env, const char *message)
     return (emacs_value)NULL;
 }
 
-static bool same_thread(void)
+static bool same_thread(Surface *s)
 {
-    return !owner_thread || owner_thread == g_thread_self();
+    return !s->owner_thread || s->owner_thread == g_thread_self();
 }
 
 static bool read_vector(emacs_env *env, emacs_value value, ptrdiff_t size, double *out)
@@ -106,17 +109,17 @@ static GtkWidget *find_widget(const char *title)
     return s.found;
 }
 
-static void add_curve(cairo_t *cr, const double *p)
+static void add_curve(Surface *s, cairo_t *cr, const double *p)
 {
     double a[8];
     memcpy(a,p,sizeof(a));
-    if (flip_y)
-        for (int i=1;i<8;i+=2) a[i]=clip[3]-a[i];
+    if (s->flip_y)
+        for (int i=1;i<8;i+=2) a[i]=s->clip[3]-a[i];
     cairo_move_to(cr,a[0],a[1]);
     cairo_curve_to(cr,a[2],a[3],a[4],a[5],a[6],a[7]);
     double dx=a[6]-a[4],dy=a[7]-a[5];
     double length=hypot(dx,dy),chord=hypot(a[6]-a[0],a[7]-a[1]);
-    double back=fmin(fmax(5.,fmin(12.,4.5*style[4])),fmin(.8*length,.55*chord));
+    double back=fmin(fmax(5.,fmin(12.,4.5*s->style[4])),fmin(.8*length,.55*chord));
     if (back < 2.) return;
     dx/=length;dy/=length;
     double spread=.45*back;
@@ -125,40 +128,40 @@ static void add_curve(cairo_t *cr, const double *p)
     cairo_line_to(cr,a[6]-back*dx+spread*dy,a[7]-back*dy-spread*dx);
 }
 
-static gboolean draw_after(GtkWidget *w, cairo_t *cr, gpointer unused)
+static gboolean draw_after(GtkWidget *w, cairo_t *cr, gpointer data)
 {
-    (void)unused;
-    ++callbacks;
-    if (!active || widget != w || !gtk_widget_get_mapped(w) ||
+    Surface *s = data;
+    ++s->callbacks;
+    if (s->retired || !s->active || s->widget != w || !gtk_widget_get_mapped(w) ||
         !gtk_cairo_should_draw_window(cr,gtk_widget_get_window(w)))
         return FALSE;
-    if (gtk_widget_get_allocated_width(w)!=bound_width ||
-        gtk_widget_get_allocated_height(w)!=bound_height ||
-        gtk_widget_get_scale_factor(w)!=bound_scale) {
-        active=false;
-        ++geometry_generation;
+    if (gtk_widget_get_allocated_width(w)!=s->bound_width ||
+        gtk_widget_get_allocated_height(w)!=s->bound_height ||
+        gtk_widget_get_scale_factor(w)!=s->bound_scale) {
+        s->active=false;
+        ++s->geometry_generation;
         return FALSE;
     }
     cairo_save(cr);
-    cairo_rectangle(cr,clip[0],clip[1],clip[2],clip[3]);
+    cairo_rectangle(cr,s->clip[0],s->clip[1],s->clip[2],s->clip[3]);
     cairo_clip(cr);
-    cairo_translate(cr,clip[0],clip[1]);
+    cairo_translate(cr,s->clip[0],s->clip[1]);
     cairo_set_operator(cr,CAIRO_OPERATOR_OVER);
-    cairo_set_source_rgba(cr,style[0],style[1],style[2],style[3]);
-    cairo_set_line_width(cr,style[4]);
+    cairo_set_source_rgba(cr,s->style[0],s->style[1],s->style[2],s->style[3]);
+    cairo_set_line_width(cr,s->style[4]);
     cairo_set_line_cap(cr,CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr,CAIRO_LINE_JOIN_ROUND);
-    for (ptrdiff_t i=0;i<count;++i) add_curve(cr,curves[i]);
+    for (ptrdiff_t i=0;i<s->count;++i) add_curve(s, cr,s->curves[i]);
     cairo_stroke(cr);
     cairo_restore(cr);
-    ++paints;
+    ++s->paints;
     return FALSE;
 }
 
-static void invalidate(GtkWidget *w)
+static void invalidate(Surface *s, GtkWidget *w)
 {
-    if (active) {
-        active=false;
+    if (s->active) {
+        s->active=false;
         if (gtk_widget_get_mapped(w)) gtk_widget_queue_draw(w);
     }
 }
@@ -166,90 +169,150 @@ static void invalidate(GtkWidget *w)
 /* Geometry changes are asynchronous relative to Lisp.  Preserve a
    generation even if the widget changes and changes back between
    samples.  Never invoke Lisp from a GTK signal callback. */
-static void invalidate_geometry(GtkWidget *w)
+static void invalidate_geometry(Surface *s, GtkWidget *w)
 {
-    ++geometry_generation;
-    invalidate(w);
+    ++s->geometry_generation;
+    invalidate(s, w);
 }
 
-static void on_resize(GtkWidget *w,GtkAllocation *allocation,gpointer unused)
+static void on_resize(GtkWidget *w,GtkAllocation *allocation,gpointer data)
 {
-    (void)unused;
-    if (active && (allocation->width!=bound_width || allocation->height!=bound_height))
-        invalidate_geometry(w);
+    Surface *s = data;
+    if (s->active && (allocation->width!=s->bound_width || allocation->height!=s->bound_height))
+        invalidate_geometry(s, w);
 }
 
-static void on_scale(GtkWidget *w,GParamSpec *property,gpointer unused)
+static void on_scale(GtkWidget *w,GParamSpec *property,gpointer data)
 {
-    (void)property;(void)unused;
-    if (active && gtk_widget_get_scale_factor(w)!=bound_scale)
-        invalidate_geometry(w);
+    (void)property;
+    Surface *s = data;
+    if (s->active && gtk_widget_get_scale_factor(w)!=s->bound_scale)
+        invalidate_geometry(s, w);
 }
 
-static void on_unmap(GtkWidget *w,gpointer unused)
+static void on_unmap(GtkWidget *w,gpointer data)
 {
-    (void)unused;
-    if (active) invalidate_geometry(w);
+    Surface *s = data;
+    if (s->active) invalidate_geometry(s, w);
 }
 
-static void detach(void)
+static void detach(Surface *s)
 {
-    GtkWidget *w=widget;
-    active=false;
-    count=0;
+    GtkWidget *w=s->widget;
+    s->active=false;
+    s->count=0;
     if (!w) return;
     /* Disconnect first. Queued GTK repaints see no overlay. */
-    g_signal_handler_disconnect(w,draw_handler);
-    g_signal_handler_disconnect(w,resize_handler);
-    g_signal_handler_disconnect(w,unmap_handler);
-    g_signal_handler_disconnect(w,destroy_handler);
-    g_signal_handler_disconnect(w,scale_handler);
-    g_object_remove_weak_pointer(G_OBJECT(w),(gpointer*)&widget);
-    widget=NULL;
-    draw_handler=resize_handler=unmap_handler=destroy_handler=scale_handler=0;
+    g_signal_handler_disconnect(w,s->draw_handler);
+    g_signal_handler_disconnect(w,s->resize_handler);
+    g_signal_handler_disconnect(w,s->unmap_handler);
+    g_signal_handler_disconnect(w,s->destroy_handler);
+    g_signal_handler_disconnect(w,s->scale_handler);
+    g_object_remove_weak_pointer(G_OBJECT(w),(gpointer*)&s->widget);
+    s->widget=NULL;
+    s->draw_handler=s->resize_handler=s->unmap_handler=s->destroy_handler=s->scale_handler=0;
     if (!gtk_widget_in_destruction(w) && gtk_widget_get_mapped(w))
         gtk_widget_queue_draw(w);
 }
 
-static void on_destroy(GtkWidget *w,gpointer unused)
+static void on_destroy(GtkWidget *w,gpointer data)
 {
-    (void)unused;
-    if (widget==w) detach();
+    Surface *s = data;
+    if (s->widget==w) detach(s);
+}
+
+/* GTK signal closures and the weak-pointer location refer to this
+   heap object until detach completes. A GC finalizer must not invoke
+   GTK while Emacs is collecting Lisp objects. Retire immediately and
+   schedule detach/free on the same GUI main context. An unbound object
+   can be freed directly. The production clear path detaches synchronously. */
+static gboolean finalize_on_main(gpointer data)
+{
+    Surface *s = data;
+    if (!same_thread(s)) return G_SOURCE_CONTINUE;
+    detach(s);
+    free(s);
+    return G_SOURCE_REMOVE;
+}
+
+static void finalize_surface(void *data)
+{
+    Surface *s = data;
+    if (!s) return;
+    if (!s->widget) {
+        free(s);
+        return;
+    }
+    s->retired = true;
+    g_idle_add_full(G_PRIORITY_HIGH_IDLE, finalize_on_main, s, NULL);
+}
+
+static Surface *get_surface(emacs_env *env, emacs_value value)
+{
+    void (*finalizer)(void *) = env->get_user_finalizer(env, value);
+    if (pending(env)) return NULL;
+    if (finalizer != finalize_surface) {
+        fail(env,"Quiver PGTK: invalid surface handle");
+        return NULL;
+    }
+    Surface *s = env->get_user_ptr(env, value);
+    if (pending(env)) return NULL;
+    if (!s || s->retired) {
+        fail(env,"Quiver PGTK: retired surface handle");
+        return NULL;
+    }
+    return s;
+}
+
+static emacs_value create(emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+    (void)n;(void)args;(void)data;
+    Surface *s = calloc(1, sizeof(*s));
+    if (!s) return fail(env,"Quiver PGTK: allocation failed");
+    emacs_value value = env->make_user_ptr(env, finalize_surface, s);
+    if (pending(env)) free(s);
+    return value;
 }
 
 static emacs_value bind_widget(emacs_env *env,ptrdiff_t n,emacs_value *args,void *data)
 {
     (void)n;(void)data;
-    if (!same_thread()) return fail(env,"Quiver PGTK: wrong GTK thread");
+    Surface *s = get_surface(env,args[0]);
+    if (!s) return (emacs_value)NULL;
+    ++args;
+    if (!same_thread(s)) return fail(env,"Quiver PGTK: wrong GTK thread");
     char *title=read_title(env,args[0]);
     if (!title) return fail(env,"Quiver PGTK: invalid frame title");
     GtkWidget *found=find_widget(title);
     free(title);
     if (!found) return fail(env,"Quiver PGTK: no unique mapped Wayland EmacsFixed");
-    detach();
-    owner_thread=g_thread_self();
-    widget=found;
-    g_object_add_weak_pointer(G_OBJECT(widget),(gpointer*)&widget);
-    draw_handler=g_signal_connect_after(widget,"draw",G_CALLBACK(draw_after),NULL);
-    resize_handler=g_signal_connect_after(widget,"size-allocate",G_CALLBACK(on_resize),NULL);
-    unmap_handler=g_signal_connect(widget,"unmap",G_CALLBACK(on_unmap),NULL);
-    destroy_handler=g_signal_connect(widget,"destroy",G_CALLBACK(on_destroy),NULL);
-    scale_handler=g_signal_connect_after(widget,"notify::scale-factor",G_CALLBACK(on_scale),NULL);
-    paints=callbacks=geometry_generation=0;
+    detach(s);
+    s->owner_thread=g_thread_self();
+    s->widget=found;
+    g_object_add_weak_pointer(G_OBJECT(s->widget),(gpointer*)&s->widget);
+    s->draw_handler=g_signal_connect_after(s->widget,"draw",G_CALLBACK(draw_after),s);
+    s->resize_handler=g_signal_connect_after(s->widget,"size-allocate",G_CALLBACK(on_resize),s);
+    s->unmap_handler=g_signal_connect(s->widget,"unmap",G_CALLBACK(on_unmap),s);
+    s->destroy_handler=g_signal_connect(s->widget,"destroy",G_CALLBACK(on_destroy),s);
+    s->scale_handler=g_signal_connect_after(s->widget,"notify::scale-factor",G_CALLBACK(on_scale),s);
+    s->paints=s->callbacks=s->geometry_generation=0;
     return env->intern(env,"t");
 }
 
 static emacs_value update(emacs_env *env,ptrdiff_t n,emacs_value *args,void *data)
 {
     (void)n;(void)data;
-    if (!same_thread() || !widget) return fail(env,"Quiver PGTK: no bound widget");
+    Surface *s = get_surface(env,args[0]);
+    if (!s) return (emacs_value)NULL;
+    ++args;
+    if (!same_thread(s) || !s->widget) return fail(env,"Quiver PGTK: no bound widget");
     double new_clip[4],new_style[5],new_curves[MAX_CURVES][8];
     if (!read_vector(env,args[0],4,new_clip) ||
         !read_vector(env,args[2],5,new_style))
         return fail(env,"Quiver PGTK: invalid geometry");
-    int w=gtk_widget_get_allocated_width(widget);
-    int h=gtk_widget_get_allocated_height(widget);
-    int scale=gtk_widget_get_scale_factor(widget);
+    int w=gtk_widget_get_allocated_width(s->widget);
+    int h=gtk_widget_get_allocated_height(s->widget);
+    int scale=gtk_widget_get_scale_factor(s->widget);
     if (new_clip[0]<0 || new_clip[1]<0 ||
         new_clip[2]<=0 || new_clip[3]<=0 ||
         new_clip[0]+new_clip[2]>w || new_clip[1]+new_clip[3]>h)
@@ -270,64 +333,70 @@ static emacs_value update(emacs_env *env,ptrdiff_t n,emacs_value *args,void *dat
     }
     bool flip=env->is_not_nil(env,args[3]);
     if (pending(env)) return (emacs_value)NULL;
-    if (!nc || new_style[3]==0 || !gtk_widget_get_mapped(widget)) {
-        invalidate(widget);
+    if (!nc || new_style[3]==0 || !gtk_widget_get_mapped(s->widget)) {
+        invalidate(s, s->widget);
         return env->intern(env,"t");
     }
-    if (active && count==nc && flip_y==flip && bound_width==w &&
-        bound_height==h && bound_scale==scale &&
-        memcmp(clip,new_clip,sizeof(clip))==0 &&
-        memcmp(style,new_style,sizeof(style))==0 &&
-        memcmp(curves,new_curves,(size_t)nc*sizeof(curves[0]))==0)
+    if (s->active && s->count==nc && s->flip_y==flip && s->bound_width==w &&
+        s->bound_height==h && s->bound_scale==scale &&
+        memcmp(s->clip,new_clip,sizeof(s->clip))==0 &&
+        memcmp(s->style,new_style,sizeof(s->style))==0 &&
+        memcmp(s->curves,new_curves,(size_t)nc*sizeof(s->curves[0]))==0)
         return env->intern(env,":unchanged");
-    memcpy(clip,new_clip,sizeof(clip));
-    memcpy(style,new_style,sizeof(style));
-    memcpy(curves,new_curves,(size_t)nc*sizeof(curves[0]));
-    count=nc;flip_y=flip;bound_width=w;bound_height=h;bound_scale=scale;
-    active=true;
+    memcpy(s->clip,new_clip,sizeof(s->clip));
+    memcpy(s->style,new_style,sizeof(s->style));
+    memcpy(s->curves,new_curves,(size_t)nc*sizeof(s->curves[0]));
+    s->count=nc;s->flip_y=flip;s->bound_width=w;s->bound_height=h;s->bound_scale=scale;
+    s->active=true;
     /* Use the normal GTK invalidation path. Never drive the main loop
        synchronously or draw directly into the GdkWindow from Lisp. */
-    gtk_widget_queue_draw(widget);
+    gtk_widget_queue_draw(s->widget);
     return env->intern(env,"t");
 }
 
 static emacs_value hide(emacs_env *env,ptrdiff_t n,emacs_value *args,void *data)
 {
-    (void)n;(void)args;(void)data;
-    if (!same_thread()) return fail(env,"Quiver PGTK: wrong GTK thread");
-    if (widget) invalidate(widget);
+    (void)n;(void)data;
+    Surface *s = get_surface(env,args[0]);
+    if (!s) return (emacs_value)NULL;
+    if (!same_thread(s)) return fail(env,"Quiver PGTK: wrong GTK thread");
+    if (s->widget) invalidate(s, s->widget);
     return env->intern(env,"t");
 }
 
 static emacs_value clear(emacs_env *env,ptrdiff_t n,emacs_value *args,void *data)
 {
-    (void)n;(void)args;(void)data;
-    if (!same_thread()) return fail(env,"Quiver PGTK: wrong GTK thread");
-    detach();
+    (void)n;(void)data;
+    Surface *s = get_surface(env,args[0]);
+    if (!s) return (emacs_value)NULL;
+    if (!same_thread(s)) return fail(env,"Quiver PGTK: wrong GTK thread");
+    detach(s);
     return env->intern(env,"t");
 }
 
 static emacs_value inspect(emacs_env *env,ptrdiff_t n,emacs_value *args,void *data)
 {
-    (void)n;(void)args;(void)data;
-    if (!same_thread()) return fail(env,"Quiver PGTK: wrong GTK thread");
+    (void)n;(void)data;
+    Surface *s = get_surface(env,args[0]);
+    if (!s) return (emacs_value)NULL;
+    if (!same_thread(s)) return fail(env,"Quiver PGTK: wrong GTK thread");
     int x=0,y=0,w=0,h=0,tw=0,th=0,scale=0;
     bool translated=false;
-    if (widget) {
-        GtkWidget *top=gtk_widget_get_toplevel(widget);
-        translated=gtk_widget_translate_coordinates(widget,top,0,0,&x,&y);
-        w=gtk_widget_get_allocated_width(widget);
-        h=gtk_widget_get_allocated_height(widget);
+    if (s->widget) {
+        GtkWidget *top=gtk_widget_get_toplevel(s->widget);
+        translated=gtk_widget_translate_coordinates(s->widget,top,0,0,&x,&y);
+        w=gtk_widget_get_allocated_width(s->widget);
+        h=gtk_widget_get_allocated_height(s->widget);
         tw=gtk_widget_get_allocated_width(top);
         th=gtk_widget_get_allocated_height(top);
-        scale=gtk_widget_get_scale_factor(widget);
+        scale=gtk_widget_get_scale_factor(s->widget);
     }
     emacs_value info[]={
-        env->intern(env,":bound"),env->intern(env,widget?"t":"nil"),
-        env->intern(env,":active"),env->intern(env,active&&widget?"t":"nil"),
-        env->intern(env,":mapped"),env->intern(env,widget&&gtk_widget_get_mapped(widget)?"t":"nil"),
-        env->intern(env,":geometry-generation"),env->make_integer(env,geometry_generation),
-        env->intern(env,":wayland"),env->intern(env,widget?"t":"nil"),
+        env->intern(env,":bound"),env->intern(env,s->widget?"t":"nil"),
+        env->intern(env,":active"),env->intern(env,s->active&&s->widget?"t":"nil"),
+        env->intern(env,":mapped"),env->intern(env,s->widget&&gtk_widget_get_mapped(s->widget)?"t":"nil"),
+        env->intern(env,":geometry-generation"),env->make_integer(env,s->geometry_generation),
+        env->intern(env,":wayland"),env->intern(env,s->widget?"t":"nil"),
         env->intern(env,":translated"),env->intern(env,translated?"t":"nil"),
         env->intern(env,":origin-x"),env->make_integer(env,x),
         env->intern(env,":origin-y"),env->make_integer(env,y),
@@ -336,8 +405,8 @@ static emacs_value inspect(emacs_env *env,ptrdiff_t n,emacs_value *args,void *da
         env->intern(env,":top-width"),env->make_integer(env,tw),
         env->intern(env,":top-height"),env->make_integer(env,th),
         env->intern(env,":scale"),env->make_integer(env,scale),
-        env->intern(env,":paints"),env->make_integer(env,paints),
-        env->intern(env,":callbacks"),env->make_integer(env,callbacks)
+        env->intern(env,":paints"),env->make_integer(env,s->paints),
+        env->intern(env,":callbacks"),env->make_integer(env,s->callbacks)
     };
     return env->funcall(env,env->intern(env,"list"),sizeof(info)/sizeof(info[0]),info);
 }
@@ -357,11 +426,12 @@ int emacs_module_init(struct emacs_runtime *runtime)
     emacs_env *env=runtime->get_environment(runtime);
     if (env->size<(ptrdiff_t)sizeof(*env)) return 2;
     /* Loading the module does not initialize GTK or discover a display. */
-    reg(env,"quiver-pgtk-bind",1,bind_widget);
-    reg(env,"quiver-pgtk-update",4,update);
-    reg(env,"quiver-pgtk-hide",0,hide);
-    reg(env,"quiver-pgtk-clear",0,clear);
-    reg(env,"quiver-pgtk-inspect",0,inspect);
+    reg(env,"quiver-pgtk-create",0,create);
+    reg(env,"quiver-pgtk-bind",2,bind_widget);
+    reg(env,"quiver-pgtk-update",5,update);
+    reg(env,"quiver-pgtk-hide",1,hide);
+    reg(env,"quiver-pgtk-clear",1,clear);
+    reg(env,"quiver-pgtk-inspect",1,inspect);
     if (pending(env)) return 3;
     emacs_value feature=env->intern(env,"quiver-pgtk-native");
     env->funcall(env,env->intern(env,"provide"),1,&feature);
