@@ -105,7 +105,11 @@ Lanes compress when the window has insufficient room."
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
   window buffer source targets renderer automatic calibration last-geometry last-error
-  geometry-key geometry-timer status-function timer refreshing independent)
+  geometry-key geometry-timer status-function timer refreshing independent spanning)
+
+(cl-defstruct (quiver--placement (:constructor quiver--placement-create))
+  "A visible semantic range's window, frame-relative edges and local rectangle."
+  window edges rect)
 
 (defvar quiver--sessions nil
   "Alist of ordinary windows and their owned drawing sessions.
@@ -395,6 +399,150 @@ by buffer position, then require a real glyph rectangle."
                              (quiver--range-rect range window width height))
              when rect collect rect)))
 
+(defun quiver--edge-width (edges)
+  "Return the width of the pixel rectangle EDGES."
+  (- (nth 2 edges) (nth 0 edges)))
+
+(defun quiver--edge-height (edges)
+  "Return the height of the pixel rectangle EDGES."
+  (- (nth 3 edges) (nth 1 edges)))
+
+(defun quiver--edges-to-clip (edges)
+  "Convert frame-relative EDGES into the native logical-pixel clip."
+  (quiver--float-vector (nth 0 edges) (nth 1 edges)
+                        (quiver--edge-width edges) (quiver--edge-height edges)))
+
+(defun quiver--spanning-layout (session)
+  "Return same-document text clips in SESSION's frame, owner first.
+The window order is deterministic for the current layout.  Do not
+select windows or search other frames, buffers or minibuffers."
+  (let ((owner (quiver--session-window session))
+        (buffer (quiver--session-buffer session)))
+    (cl-loop for window in (window-list (window-frame owner) 'never owner)
+             when (and (window-live-p window)
+                       (not (window-minibuffer-p window))
+                       (eq (window-buffer window) buffer))
+             collect (cons window (window-inside-pixel-edges window)))))
+
+(defun quiver--place-range (range layout)
+  "Resolve RANGE to its first visible glyph rectangle in ordered LAYOUT.
+The semantic range remains owned by its session; a placement owns no
+markers or native resources."
+  (cl-loop for entry in layout
+           for window = (car entry)
+           for edges = (cdr entry)
+           for width = (quiver--edge-width edges)
+           for height = (quiver--edge-height edges)
+           thereis (when (and (>= width 3) (>= height 3))
+                     (when-let* ((rect (quiver--range-rect range window width height)))
+                       (quiver--placement-create :window window :edges edges
+                                                 :rect rect)))))
+
+(defun quiver--bounding-edges (rectangles)
+  "Return the smallest rectangle containing nonempty RECTANGLES."
+  (list (apply #'min (mapcar #'car rectangles))
+        (apply #'min (mapcar #'cadr rectangles))
+        (apply #'max (mapcar (lambda (rect) (nth 2 rect)) rectangles))
+        (apply #'max (mapcar (lambda (rect) (nth 3 rect)) rectangles))))
+
+(defun quiver--placement-in-clip (placement edges)
+  "Translate PLACEMENT's glyph rectangle into the clip defined by EDGES."
+  (let* ((origin (quiver--placement-edges placement))
+         (dx (- (car origin) (car edges)))
+         (dy (- (cadr origin) (cadr edges))))
+    (cl-loop for value in (quiver--placement-rect placement)
+             for i from 0 collect (+ value (if (= (% i 2) 0) dx dy)))))
+
+(defun quiver--curve-in-clip (curve old-edges new-edges)
+  "Translate a local CURVE from OLD-EDGES to NEW-EDGES."
+  (let ((dx (- (car old-edges) (car new-edges)))
+        (dy (- (cadr old-edges) (cadr new-edges))))
+    (vconcat (cl-loop for value across curve
+                      for i from 0 collect (+ value (if (= (% i 2) 0) dx dy))))))
+
+(defun quiver--local-geometry (session limit)
+  "Compute SESSION's original window-local geometry with arrow LIMIT."
+  (let* ((window (quiver--session-window session))
+         (edges (window-inside-pixel-edges window))
+         (width (quiver--edge-width edges))
+         (height (quiver--edge-height edges))
+         (source (quiver--range-rect (quiver--session-source session)
+                                     window width height))
+         (curves (cond
+                  ((or (< width 3) (< height 3)) nil)
+                  ((quiver--session-calibration session)
+                   (list (quiver--float-vector 20 20 100 20 100 80 160 80)))
+                  ((and source (> limit 0))
+                   (quiver--route-curves
+                    source
+                    (quiver--visible-target-rects
+                     (quiver--session-targets session) window width height)
+                    width height limit)))))
+    (list :clip (quiver--edges-to-clip edges) :curves curves :source source)))
+
+(defun quiver--spanning-geometry (session limit)
+  "Compute same-document geometry for SESSION across ordinary splits.
+Use one placement per semantic endpoint, preferring the owner window.
+If the owner lacks a reference, prefer a placement alongside the
+definition before considering other windows.  Local curves retain their
+original clip-local routing and consume the arrow budget first.  Expand
+the native clip only if a spanning curve is actually produced.
+This private path does not change semantic activation or native ownership."
+  (when-let* ((layout (quiver--spanning-layout session))
+              (source (quiver--place-range (quiver--session-source session) layout)))
+    (let* ((window (quiver--placement-window source))
+           (local-edges (quiver--placement-edges source))
+           (local-source (quiver--placement-rect source))
+           (target-layout (delete-dups
+                           (append (list (car layout) (assq window layout))
+                                   (copy-sequence layout))))
+           (targets (delete-dups
+                     (delq nil
+                           (mapcar (lambda (range)
+                                     (quiver--place-range range target-layout))
+                                   (quiver--session-targets session)))))
+           (local (cl-remove-if-not
+                   (lambda (target) (eq window (quiver--placement-window target)))
+                   targets))
+           (remote (cl-remove-if
+                    (lambda (target) (eq window (quiver--placement-window target)))
+                    targets))
+           (local-curves
+            (quiver--route-curves local-source
+                                  (mapcar #'quiver--placement-rect local)
+                                  (quiver--edge-width local-edges)
+                                  (quiver--edge-height local-edges) limit))
+           (remaining (- limit (length local-curves)))
+           (edges local-edges)
+           (curves local-curves))
+      (when (and remote (> remaining 0))
+        (let* ((expanded (quiver--bounding-edges
+                          (cons local-edges (mapcar #'quiver--placement-edges remote))))
+               (spanning (quiver--route-curves
+                          (quiver--placement-in-clip source expanded)
+                          (mapcar (lambda (target)
+                                    (quiver--placement-in-clip target expanded))
+                                  remote)
+                          (quiver--edge-width expanded)
+                          (quiver--edge-height expanded) remaining)))
+          (when spanning
+            (setq edges expanded
+                  curves (append
+                          (mapcar (lambda (curve)
+                                    (quiver--curve-in-clip curve local-edges expanded))
+                                  local-curves)
+                          spanning)))))
+      (list :clip (quiver--edges-to-clip edges) :curves curves
+            :source (quiver--placement-in-clip source edges)))))
+
+(defun quiver--session-geometry (session)
+  "Compute SESSION's geometry without touching renderer resources."
+  (let ((limit (max 0 (min 100 quiver-max-arrows))))
+    (or (and (quiver--session-spanning session)
+             (not (quiver--session-calibration session))
+             (quiver--spanning-geometry session limit))
+        (quiver--local-geometry session limit))))
+
 (defun quiver--style (frame)
   "Convert the stroke face in FRAME to the native RGBA/width vector."
   (let* ((name (face-foreground 'quiver-stroke frame t))
@@ -579,27 +727,10 @@ With no EXPECTED, refresh the current session for developer convenience."
                 (when (quiver--session-ready-p session)
                   (with-current-buffer (quiver--session-buffer session)
                     (let* ((window (quiver--session-window session))
-                           (edges (window-inside-pixel-edges window))
-                           (width (- (nth 2 edges) (nth 0 edges)))
-                           (height (- (nth 3 edges) (nth 1 edges)))
-                           (clip (quiver--float-vector (nth 0 edges) (nth 1 edges)
-                                                       width height))
-                           (source (quiver--range-rect (quiver--session-source session)
-                                                       window width height))
-                           (limit (max 0 (min 100 quiver-max-arrows)))
-                           (curves (cond
-                                    ((or (< width 3) (< height 3)) nil)
-                                    ((quiver--session-calibration session)
-                                     (list (quiver--float-vector
-                                            20 20 100 20 100 80 160 80)))
-                                    ((and source (> limit 0))
-                                     (quiver--route-curves
-                                      source
-                                      (quiver--visible-target-rects
-                                       (quiver--session-targets session) window width height)
-                                      width height limit)))))
-                      (setf (quiver--session-last-geometry session)
-                            (list :clip clip :curves curves :source source))
+                           (geometry (quiver--session-geometry session))
+                           (clip (plist-get geometry :clip))
+                           (curves (plist-get geometry :curves)))
+                      (setf (quiver--session-last-geometry session) geometry)
                       (let ((status (if curves
                                         (quiver--paint clip curves
                                                        (quiver--style (window-frame window))
@@ -632,8 +763,18 @@ With no EXPECTED, refresh the current session for developer convenience."
         (quiver--queue-session session)))))
 
 (defun quiver--window-scrolled (window &rest _)
-  "Queue only the scrolled WINDOW's session."
-  (quiver--queue-session (quiver--session-for-window window)))
+  "Queue WINDOW's own session and relevant private spanning sessions.
+An ordinary local drawing still observes only its own window's scroll."
+  (dolist (entry quiver--sessions)
+    (let* ((session (cdr entry))
+           (owner (quiver--session-window session)))
+      (when (or (eq owner window)
+                (and (quiver--session-spanning session)
+                     (window-live-p owner)
+                     (window-live-p window)
+                     (eq (window-frame owner) (window-frame window))
+                     (eq (quiver--session-buffer session) (window-buffer window))))
+        (quiver--queue-session session)))))
 
 (defun quiver--poll-geometry (expected)
   "Queue a geometry pass if EXPECTED's native metrics have changed.
@@ -758,10 +899,11 @@ Only factory-backed independent renderers may coexist."
                             (quiver--session-independent (cdr entry)))
                           quiver--sessions)))))
 
-(defun quiver--draw-session (window source targets &optional replace-all)
+(defun quiver--draw-session (window source targets &optional replace-all spanning)
   "Attach a drawing session to WINDOW for SOURCE and TARGETS.
 When REPLACE-ALL is non-nil, preserve the manual API's replacement
-semantics.  Otherwise never displace any existing owner."
+semantics.  Otherwise never displace any existing owner.
+Private SPANNING permits same-document placements in other splits."
   (unless (and (window-live-p window) (not (window-minibuffer-p window)))
     (user-error "Choose a live ordinary window"))
   (let* ((buffer (window-buffer window))
@@ -793,7 +935,8 @@ semantics.  Otherwise never displace any existing owner."
                                           :source source-range
                                           :targets (nreverse target-ranges)
                                           :renderer renderer
-                                          :independent (and instantiate t)))
+                                          :independent (and instantiate t)
+                                          :spanning spanning))
             ;; Register before binding so a partial bind is always released.
             (push (cons window session) quiver--sessions)
             (funcall (quiver--renderer-bind renderer) frame)

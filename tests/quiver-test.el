@@ -88,6 +88,120 @@
       (should-not (marker-buffer (quiver--range-start source)))
       (should-not (marker-buffer (quiver--range-end target))))))
 
+(ert-deftest quiver-spanning-geometry-preserves-local-curves-and-budget ()
+  (dolist (side '(right below))
+    (save-window-excursion
+      (delete-other-windows)
+      (with-temp-buffer
+        (insert "aaa bbb ccc ddd")
+        (let* ((owner (selected-window))
+               (sibling (split-window owner nil side))
+               (buffer (current-buffer))
+               (source (quiver--make-range '(1 . 4) buffer))
+               (targets (mapcar (lambda (range) (quiver--make-range range buffer))
+                                '((5 . 8) (9 . 12) (13 . 16) (9 . 12))))
+               (session (quiver--session-create :window owner :buffer buffer
+                                                :source source :targets targets
+                                                :spanning t))
+               (sibling-edges (if (eq side 'right) '(230 40 430 240)
+                                '(20 250 220 450)))
+               (remote-visible t)
+               (quiver-routing 'adaptive)
+               (quiver-arrow-gap 3.0)
+               (quiver-line-width 1.8)
+               (quiver-lane-spacing 8.0)
+               (quiver-max-arrows 20))
+          (set-window-buffer owner buffer)
+          (set-window-buffer sibling buffer)
+          (unwind-protect
+              (cl-letf (((symbol-function 'window-inside-pixel-edges)
+                         (lambda (&optional window)
+                           (if (eq window owner) '(20 40 220 240) sibling-edges)))
+                        ((symbol-function 'quiver--range-rect)
+                         (lambda (range window _width _height)
+                           (pcase (car (quiver--range-positions range))
+                             (1 (when (eq window owner) '(40 40 65 54)))
+                             ;; Visible in both views: use the owner once.
+                             (5 '(100 80 125 94))
+                             (9 (when (and remote-visible (eq window sibling))
+                                  '(50 120 75 134)))
+                             (_ nil)))))
+                (let* ((geometry (quiver--session-geometry session))
+                       (curves (plist-get geometry :curves))
+                       (clip (plist-get geometry :clip))
+                       (expected-local (car (quiver--route-curves
+                                             '(40 40 65 54) '((100 80 125 94))
+                                             200 200 20)))
+                       (remote-rect (if (eq side 'right)
+                                        '(260 120 285 134)
+                                      '(50 330 75 344)))
+                       (expected-remote
+                        (car (quiver--route-curves
+                              '(40 40 65 54) (list remote-rect)
+                              (aref clip 2) (aref clip 3) 19))))
+                  (should (equal clip (if (eq side 'right)
+                                         [20.0 40.0 410.0 200.0]
+                                       [20.0 40.0 200.0 410.0])))
+                  (should (= 2 (length curves)))
+                  (should (equal (car curves) expected-local))
+                  (should (equal (cadr curves) expected-remote))
+                  (should (eq (selected-window) owner))
+                  (let ((quiver-max-arrows 1))
+                    (should (equal (quiver--session-geometry session)
+                                   (list :clip [20.0 40.0 200.0 200.0]
+                                         :curves (list expected-local)
+                                         :source '(40 40 65 54)))))
+                  (setq remote-visible nil)
+                  (should (equal (quiver--session-geometry session)
+                                 (list :clip [20.0 40.0 200.0 200.0]
+                                       :curves (list expected-local)
+                                       :source '(40 40 65 54))))
+                  (setq remote-visible t)
+                  (should (equal geometry (quiver--session-geometry session)))))
+            (quiver--free-range source)
+            (mapc #'quiver--free-range targets)))))))
+
+(ert-deftest quiver-spanning-geometry-can-find-definition-in-another-view ()
+  (save-window-excursion
+    (delete-other-windows)
+    (with-temp-buffer
+      (insert "aaa bbb")
+      (let* ((owner (selected-window))
+             (sibling (split-window-right))
+             (buffer (current-buffer))
+             (source (quiver--make-range '(1 . 4) buffer))
+             (target (quiver--make-range '(5 . 8) buffer))
+             (session (quiver--session-create :window owner :buffer buffer
+                                              :source source :targets (list target)
+                                              :spanning t))
+             (quiver-routing 'adaptive)
+             (quiver-max-arrows 20))
+        (set-window-buffer owner buffer)
+        (set-window-buffer sibling buffer)
+        (unwind-protect
+            (cl-letf (((symbol-function 'window-inside-pixel-edges)
+                       (lambda (&optional window)
+                         (if (eq window owner) '(230 40 430 240) '(20 40 220 240))))
+                      ((symbol-function 'quiver--range-rect)
+                       (lambda (range window _width _height)
+                         (cond
+                          ((and (eq range source) (eq window sibling)) '(30 50 60 64))
+                          ((and (eq range target) (eq window owner)) '(80 70 110 84))))))
+              (let ((geometry (quiver--session-geometry session)))
+                (should (equal (plist-get geometry :clip) [20.0 40.0 410.0 200.0]))
+                (should (equal (plist-get geometry :source) '(30 50 60 64)))
+                (should (= 1 (length (plist-get geometry :curves))))
+                ;; A local-only session must not adopt another window.
+                (setf (quiver--session-spanning session) nil)
+                (should-not (plist-get (quiver--session-geometry session) :curves))
+                (setf (quiver--session-spanning session) t)
+                (with-temp-buffer
+                  (set-window-buffer sibling (current-buffer))
+                  (should-not (plist-get (quiver--session-geometry session) :curves)))
+                (should (eq (selected-window) owner))))
+          (quiver--free-range source)
+          (quiver--free-range target))))))
+
 (ert-deftest quiver-native-bind-restores-original-title-on-error ()
   ;; Use a real Emacs frame; mocking built-in subrs triggers native trampolines.
   (let* ((frame (selected-frame))
