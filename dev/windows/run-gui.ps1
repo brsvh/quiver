@@ -50,6 +50,10 @@ $dpiObj = Join-Path $env:TEMP 'quiver-dpi-lab.obj'
 ) | Set-Content -Encoding ascii $build
 & cmd.exe /d /c $build 2>&1 | Tee-Object (Join-Path $OutputDirectory 'build.log')
 if ($LASTEXITCODE -ne 0) { throw "Native compilation failed: $LASTEXITCODE" }
+# Exercise the actual installed build script, not a test-only substitute.
+& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PWD 'build-windows.ps1') 2>&1 |
+    Tee-Object (Join-Path $OutputDirectory 'installed-build.log')
+if ($LASTEXITCODE -ne 0) { throw 'Installed Windows helper build failed' }
 & python -m pip install --disable-pip-version-check 'Pillow==11.3.0'
 if ($LASTEXITCODE -ne 0) { throw 'Pillow install failed' }
 $originalScale = $null

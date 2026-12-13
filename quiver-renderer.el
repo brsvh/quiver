@@ -55,8 +55,11 @@ UPDATE (CLIP CURVES STYLE FLIP-Y) receives a four-element vector of
 frame-relative clip bounds (X Y WIDTH HEIGHT), a vector of eight-element
 cubic Bezier vectors in clip-local, top-left coordinates, and RGBA plus
 stroke width.  All coordinates and widths are Emacs logical pixels.
-Return :unchanged for a skipped update, or non-nil for a changed surface.
-HIDE () makes the surface invisible without releasing its binding.
+Return :unchanged for a skipped update, :pending for an asynchronous
+submission awaiting acknowledgement, or non-nil for a changed surface.
+HIDE () makes the surface invisible without releasing its binding; it
+may also return :pending.  A changed GEOMETRY-KEY queues a new refresh
+when an asynchronous acknowledgement arrives.
 CLEAR () releases all resources, including after a failed BIND.
 INSPECT () returns backend diagnostic information.
 Optional GEOMETRY-KEY () returns a comparable snapshot of native geometry
@@ -196,9 +199,32 @@ title even if the widget is missing, ambiguous or not on Wayland."
    :geometry-key #'quiver--pgtk-geometry-key)
   "Native GTK draw-after adapter for Wayland.")
 
+(declare-function quiver-win32--load "quiver-win32" (frame directory))
+(declare-function quiver-win32--bind "quiver-win32" (frame))
+(declare-function quiver-win32--update "quiver-win32" (clip curves style flip-y))
+(declare-function quiver-win32--hide "quiver-win32" ())
+(declare-function quiver-win32--clear "quiver-win32" ())
+(declare-function quiver-win32--inspect "quiver-win32" ())
+(declare-function quiver-win32--geometry-key "quiver-win32" ())
+
+(defconst quiver--w32-renderer
+  (quiver--renderer-create
+   :name 'w32
+   :load (lambda (frame directory)
+           (require 'quiver-win32)
+           (quiver-win32--load frame directory))
+   :bind (lambda (frame) (quiver-win32--bind frame))
+   :update (lambda (&rest args) (apply #'quiver-win32--update args))
+   :hide (lambda () (quiver-win32--hide))
+   :clear (lambda () (quiver-win32--clear))
+   :inspect (lambda () (quiver-win32--inspect))
+   :geometry-key (lambda () (quiver-win32--geometry-key)))
+  "Independently pumped, translucent Win32 layered surface.")
+
 (defvar quiver--renderers (list (cons 'ns quiver--ns-renderer)
                               (cons 'x quiver--x11-renderer)
-                              (cons 'pgtk quiver--pgtk-renderer))
+                              (cons 'pgtk quiver--pgtk-renderer)
+                              (cons 'w32 quiver--w32-renderer))
   "Private mapping from window-system symbols to graphical renderers.
 Backends validate their platform and optional module when loaded.")
 

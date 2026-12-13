@@ -276,6 +276,38 @@
          (should (= 2 (length (quiver--controller-overlays state))))
          (should (timerp (quiver--controller-retry-timer state))))))))
 
+(ert-deftest quiver-mode-keeps-highlights-until-asynchronous-ack ()
+  (quiver-test--with-buffer
+   (let* ((quiver-backend 'auto)
+          (quiver-highlight-references nil)
+          (quiver--session nil)
+          (quiver--timer nil)
+          (status :pending)
+          (renderer (quiver--renderer-create
+                     :name 'fake :load #'ignore :bind #'ignore
+                     :hide #'ignore :clear #'ignore
+                     :update (lambda (&rest _) status))))
+     (setq quiver-provider-function #'quiver-test--simple-provider)
+     (cl-letf (((symbol-function 'quiver--prepare-renderer)
+                (lambda (&rest _) renderer))
+               ((symbol-function 'quiver--session-ready-p)
+                (lambda (session) (eq session quiver--session)))
+               ((symbol-function 'window-inside-pixel-edges)
+                (lambda (&rest _) '(0 0 800 600))))
+       (quiver-mode 1)
+       (quiver-test--request-now)
+       (let ((state quiver--active)
+             (session quiver--session))
+         (setf (quiver--session-calibration session) t)
+         (when (timerp quiver--timer) (cancel-timer quiver--timer))
+         (quiver--refresh session)
+         (should-not (quiver--controller-native-ready state))
+         (should (= 2 (length (quiver--controller-overlays state))))
+         (setq status :unchanged)
+         (quiver--refresh session)
+         (should (quiver--controller-native-ready state))
+         (should-not (quiver--controller-overlays state)))))))
+
 (ert-deftest quiver-mode-retry-never-replaces-manual-session ()
   (quiver-test--with-buffer
    (let* ((quiver-backend 'auto)

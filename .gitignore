@@ -9,3 +9,4 @@ quiver-pkg.el
 .quiver-build.*/
 
 /quiver-x11-alpha-helper
+/quiver-win32-helper.exe

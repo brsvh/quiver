@@ -9,6 +9,7 @@
 (defvar quiver-win32-frame nil)
 (defvar quiver-win32-source nil)
 (defvar quiver-win32-target nil)
+(defvar quiver-win32-last-status nil)
 
 (defun quiver-win32-write (name content)
   "Write CONTENT atomically to NAME in the private test directory."
@@ -88,6 +89,57 @@
     (delete-frame old)
     (quiver-win32-emit-geometry)))
 
+(defun quiver-win32-provider (_query deliver)
+  "Deliver the fixture binding through the normal semantic controller."
+  (funcall deliver
+           (make-quiver-result :definition quiver-win32-source
+                               :references (list quiver-win32-target)))
+  nil)
+
+(defun quiver-win32-native-enable ()
+  "Enable the installed renderer through normal semantic activation."
+  (require 'quiver-mode)
+  (with-selected-frame quiver-win32-frame
+    (with-current-buffer quiver-win32-buffer
+      (setq-local quiver-provider-function #'quiver-win32-provider)
+      (setq-local quiver-backend 'auto)
+      (setq-local quiver-highlight-references nil)
+      (setq-local quiver-idle-delay .05)
+      (quiver-mode 1))))
+
+(defun quiver-win32-native-disable ()
+  "Dispose of the semantic controller and its renderer."
+  (with-current-buffer quiver-win32-buffer
+    (when (bound-and-true-p quiver-mode) (quiver-mode -1))))
+
+(defun quiver-win32-report-native ()
+  "Publish controller and actual worker state for the installed-path test."
+  (when (and (featurep 'quiver-mode) (buffer-live-p quiver-win32-buffer))
+    (with-current-buffer quiver-win32-buffer
+      (let* ((state quiver--active)
+             (info (and (featurep 'quiver-win32) (quiver-win32--inspect)))
+             (status
+              (json-serialize
+               (list :active (if state t :false)
+                     :ready (if (and state (quiver--controller-native-ready state)) t :false)
+                     :backend (if (and quiver--session (quiver--session-renderer quiver--session))
+                                  (symbol-name (quiver--renderer-name (quiver--session-renderer quiver--session)))
+                                "")
+                     :overlays (if state (length (quiver--controller-overlays state)) 0)
+                     :requests quiver--requests
+                     :error (if (and state (quiver--controller-render-error state))
+                                (error-message-string (quiver--controller-render-error state)) "")
+                     :worker (or (plist-get info :worker) 0)
+                     :hwnd (or (plist-get info :window) 0)
+                     :serial (or (plist-get info :serial) 0)
+                     :status (format "%s" (plist-get info :status))))))
+        (unless (equal status quiver-win32-last-status)
+          (condition-case nil
+              (progn
+                (quiver-win32-write "native-status.json" status)
+                (setq quiver-win32-last-status status))
+            (file-error nil)))))))
+
 (defun quiver-win32-poll-command ()
   "Handle a fixed test command, never arbitrary Lisp from the harness."
   (let ((file (expand-file-name "command.txt" quiver-win32-output)))
@@ -100,6 +152,10 @@
             (pcase command
               ("geometry" (quiver-win32-emit-geometry))
               ("replace-frame" (quiver-win32-replace-frame))
+              ("native-enable" (quiver-win32-native-enable))
+              ("native-disable" (quiver-win32-native-disable))
+              ("native-narrow" (setq quiver-line-width 2.0) (quiver--queue))
+              ("native-restore" (setq quiver-line-width 3.0) (quiver--queue))
               (_ (error "Unknown fixture command: %s" command)))
             (quiver-win32-write "ack.txt" command))
         (error
@@ -147,7 +203,8 @@
         (redisplay t)
         (quiver-win32-emit-geometry)
         (run-at-time .1 .1 #'quiver-win32-poll-command)
-        (run-at-time .1 .1 #'quiver-win32-report-point))
+        (run-at-time .1 .1 #'quiver-win32-report-point)
+        (run-at-time .05 .05 #'quiver-win32-report-native))
     (error
      (quiver-win32-write "emacs-error.txt" (error-message-string err))
      (kill-emacs 1))))

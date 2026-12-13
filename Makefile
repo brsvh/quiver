@@ -4,10 +4,10 @@ all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
 test:
-	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -L examples -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-lsp-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
+	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -L examples -l tests/quiver-test.el -l tests/quiver-win32-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-lsp-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
 
 byte-compile:
-	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver-renderer.el quiver.el quiver-x11-alpha.el quiver-mode.el quiver-build.el quiver-lsp.el quiver-eglot.el quiver-lsp-mode.el quiver-elisp.el
+	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver-renderer.el quiver.el quiver-x11-alpha.el quiver-win32.el quiver-mode.el quiver-build.el quiver-lsp.el quiver-eglot.el quiver-lsp-mode.el quiver-elisp.el
 
 # Exercise package.el's VC installation and generated autoloads in isolation.
 package-smoke:
@@ -67,4 +67,4 @@ eglot-demo: all
 	"$(EMACS)" -Q -L . -l quiver-eglot.el --eval '(add-hook (quote eglot-managed-mode-hook) (function quiver-eglot-setup))' examples/demo.py
 
 clean:
-	rm -f quiver-native.so quiver-native.dylib quiver-x11.so quiver-pgtk.so quiver-x11-alpha-helper *.elc
+	rm -f quiver-native.so quiver-native.dylib quiver-x11.so quiver-pgtk.so quiver-x11-alpha-helper quiver-win32-helper.exe *.elc

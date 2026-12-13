@@ -348,7 +348,7 @@
   (should (eq quiver--ns-renderer (quiver--renderer-for-system 'ns)))
   (should (eq quiver--x11-renderer (quiver--renderer-for-system 'x)))
   (should (eq quiver--pgtk-renderer (quiver--renderer-for-system 'pgtk)))
-  (should-not (quiver--renderer-for-system 'w32))
+  (should (eq (quiver--renderer-for-system 'w32) quiver--w32-renderer))
   (should-not (quiver--renderer-for-system nil)))
 
 (ert-deftest quiver-pgtk-bind-restores-title-on-error ()

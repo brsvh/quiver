@@ -1,7 +1,7 @@
 # Native Windows renderer development
 
 The first step toward Windows support is a strict graphical feasibility
-probe, not an installed renderer or a change to the current release.
+probe, now shared with the installed renderer described below.
 Emacs 30.2 exposes its real frame HWND as the decimal string
 `(frame-parameter FRAME 'window-id)` (see the versioned
 [frame implementation](https://github.com/emacs-mirror/emacs/blob/emacs-30.2/src/frame.c)).
@@ -131,10 +131,29 @@ LogicalToPhysicalPointForPerMonitorDPI. A separate 125% test exposed a
 Windows file-sharing race in the point reporter: the temporary file
 contained the correct clicked position, but replacing the old file
 failed. The fixture now retries publication on the next timer tick.
-Both fixes require fresh CI.
+All three Windows jobs passed, including live 150% -> 125% -> 150%
+on one HWND while Emacs retained its original 144-DPI coordinates.
 
 A live change on one display is not a mixed-monitor movement test.
-Actual two-monitor transitions, full lifecycle at high DPI, automatic
-installed renderer recovery, additional Windows/Emacs versions and
-production transport/build/install integration remain separate
-milestones. Windows still uses highlights in the installed package.
+Actual two-monitor transitions, full lifecycle at high DPI and
+additional Windows/Emacs versions remain separate milestones.
+
+## Installed renderer
+
+The production executable and direct probe share
+native/quiver-win32-surface.h. The executable accepts bounded numbered
+draw/hide commands on a private pipe; a single GUI thread owns the
+popup and processes commands and native messages. Lisp acknowledges
+only the latest serial and retains fallback highlights while the
+first update is pending. Worker exit or timeout feeds the existing
+semantic recovery path; clearing a session retires its worker and
+ignores late replies. No developer-only DPI setter, Python dependency,
+or automatic compiler invocation is part of the installed renderer.
+
+Run M-x quiver-build-native on Windows with Visual C++ x64 build tools.
+The CI lab invokes the same explicit build script. At each tested scale
+it exercises normal semantic activation, real desktop pixels against
+the direct probe, physical input, worker reuse across changed styles,
+deliberate worker termination, fallback highlights, recovery without
+another provider query, and mode cleanup. Installed-path integration
+requires fresh CI.

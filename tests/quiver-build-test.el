@@ -5,7 +5,9 @@
 
 (ert-deftest quiver-build-finds-packaged-source ()
   (should (equal (quiver-build--script quiver--directory)
-                 (expand-file-name "build.sh" quiver--directory))))
+                 (expand-file-name (if (eq system-type 'windows-nt)
+                                       "build-windows.ps1" "build.sh")
+                                   quiver--directory))))
 
 (ert-deftest quiver-build-selects-compiled-window-system ()
   (should (equal "native/quiver-pgtk.c"
@@ -13,7 +15,9 @@
   (should (equal "native/quiver-x11.c"
                  (quiver-build--source 'gnu/linux "GTK3 X11 MODULES")))
   (should (equal "native/quiver.m"
-                 (quiver-build--source 'darwin "NS MODULES"))))
+                 (quiver-build--source 'darwin "NS MODULES")))
+  (should (equal "native/quiver-win32.cpp"
+                 (quiver-build--source 'windows-nt "W32"))))
 
 (ert-deftest quiver-build-rejects-missing-source ()
   (let ((directory (make-temp-file "quiver-missing-source-" t)))

@@ -472,6 +472,114 @@ def lifecycle(editor, helper, geom, out, before):
                 process.wait(timeout=8)
 
 
+def installed_renderer(editor, helper, original, out):
+    """Exercise the installed helper through the default semantic registry."""
+    geom = fixture_command(editor, out, "geometry")
+    hwnd = geom["hwnd"]
+    assert hwnd == original["hwnd"]
+    activate(geom)
+    click(hwnd, geom["source_click"])
+    assert_point(out, geom["source"])
+    park(hwnd)
+    bounds = clip_rect(geom)
+    root = out / "installed"
+    root.mkdir(exist_ok=True)
+    before = screenshot(root / "before.png", bounds)
+    # The direct probe uses the same native raster implementation and
+    # provides a physical reference for the installed transport.
+    reference, probe_hwnd = open_worker(helper, geom, root / "reference")
+    try:
+        raw = (root / "reference" / "surface.bgra").read_bytes()
+        compare(root, before, screenshot(root / "reference.png", bounds), raw)
+        assert user.PostMessageW(probe_hwnd, 0x0010, 0, 0)
+        wait_retired(reference, probe_hwnd)
+    finally:
+        if reference.poll() is None:
+            reference.terminate()
+            reference.wait(timeout=8)
+
+    def state():
+        if (out / "emacs-error.txt").exists():
+            raise RuntimeError((out / "emacs-error.txt").read_text())
+        return json.loads((out / "native-status.json").read_text())
+
+    def drawn(previous_worker=None, minimum_serial=0):
+        value = state()
+        if (value["ready"] and value["backend"] == "w32" and value["status"] == "drawn"
+                and value["overlays"] == 0 and value["worker"] != previous_worker
+                and value["serial"] >= minimum_serial and value["hwnd"]
+                and user.IsWindowVisible(value["hwnd"])):
+            return value
+
+    fixture_command(editor, out, "native-enable")
+    first = wait_for(drawn, "Default semantic registry did not draw Windows arrows", 20)
+    assert first["requests"] == 1
+    assert user.GetWindow(first["hwnd"], 4) == hwnd
+    assert user.GetDpiForWindow(first["hwnd"]) == monitor_dpi(hwnd)
+    painted = screenshot(root / "installed.png", bounds)
+    compare(root, before, painted, raw)
+    click(hwnd, geom["target_click"])
+    assert_point(out, geom["target"])
+    click(hwnd, geom["source_click"])
+    assert_point(out, geom["source"])
+    park(hwnd)
+    print(f"Installed Win32 renderer drew and accepted physical input: {first}", flush=True)
+
+    # Changed style must use the same worker and advance its serial.
+    fixture_command(editor, out, "native-narrow")
+    narrow = wait_for(lambda: drawn(minimum_serial=first["serial"]+1),
+                      "Changed geometry was not acknowledged")
+    assert narrow["worker"] == first["worker"] and narrow["hwnd"] == first["hwnd"]
+    changed = screenshot(root / "narrow.png", bounds)
+    assert sum(a != b for a,b in zip(changed.getdata(), painted.getdata())) > 30
+    fixture_command(editor, out, "native-restore")
+    restored = wait_for(lambda: drawn(minimum_serial=narrow["serial"]+1),
+                        "Restored style was not acknowledged")
+    assert restored["worker"] == first["worker"] and restored["requests"] == 1
+    compare(root, before, screenshot(root / "restored.png", bounds), raw)
+    print("Installed Win32 persistent worker acknowledged changed and restored style", flush=True)
+
+    # Terminate only the worker whose HWND belongs to this isolated fixture.
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+    kernel.OpenProcess.restype = W.HANDLE
+    kernel.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
+    kernel.TerminateProcess.restype = W.BOOL
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    kernel.CloseHandle.restype = W.BOOL
+    user.GetWindowThreadProcessId.argtypes = [HWND, C.POINTER(W.DWORD)]
+    user.GetWindowThreadProcessId.restype = W.DWORD
+    worker_pid = W.DWORD()
+    assert user.GetWindowThreadProcessId(first["hwnd"], C.byref(worker_pid))
+    assert worker_pid.value == first["worker"] and worker_pid.value != geom["pid"]
+    handle = kernel.OpenProcess(0x0001, False, worker_pid.value)
+    assert handle, "Cannot open dedicated renderer worker"
+    try:
+        assert kernel.TerminateProcess(handle, 1)
+    finally:
+        kernel.CloseHandle(handle)
+
+    def fallback():
+        value = state()
+        if (value["active"] and not value["ready"] and value["overlays"] == 2
+                and value["error"] and not user.IsWindow(first["hwnd"])):
+            return value
+    fallen = wait_for(fallback, "Worker loss did not restore semantic highlights")
+    assert fallen["requests"] == 1
+    (root / "fallback.json").write_text(json.dumps(fallen), encoding="utf-8")
+    recovered = wait_for(lambda: drawn(previous_worker=first["worker"]),
+                         "Native Windows recovery did not reattach", 20)
+    assert recovered["requests"] == 1 and recovered["hwnd"] != first["hwnd"]
+    compare(root, before, screenshot(root / "recovered.png", bounds), raw)
+    print("Installed Win32 recovered from real worker termination without requerying", flush=True)
+    fixture_command(editor, out, "native-disable")
+    wait_for(lambda: not state()["active"] and not user.IsWindow(recovered["hwnd"]),
+             "Mode disable left an active native surface")
+    after = screenshot(root / "after.png", bounds)
+    assert sum(a != b for a,b in zip(before.getdata(), after.getdata())) <= 80
+    print("Installed Win32 mode cleanup passed", flush=True)
+
+
 def live_dpi_transition(editor, helper, dpi_lab, original, out):
     """Change real desktop DPI while one Emacs frame remains alive.
 
@@ -656,7 +764,12 @@ def main(emacs, helper, out):
                 remaining = sum(a != b for a,b in zip(before.getdata(), after.getdata()))
                 assert remaining <= 80, f"Clear left {remaining} changed pixels"
                 print(f"Real Win32 layered-window probe passed: {remaining} after clear", flush=True)
+            installed_renderer(editor, helper, geom, out)
             if expected_scale == 100:
+                # Installed semantic activation may have caused redisplay;
+                # the independent lifecycle probe must use fresh geometry.
+                geom = fixture_command(editor, out, "geometry")
+                before = screenshot(out / "lifecycle-before.png", clip_rect(geom))
                 lifecycle(editor, helper, geom, out, before)
             else:
                 print(f"Win32 real {expected_scale}% static rendering and click-through passed", flush=True)

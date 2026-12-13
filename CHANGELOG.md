@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Native Windows arrows using a standalone Win32 layered-window helper,
+  with GDI+ antialiasing, physical DPI mapping and click-through input.
+- Persistent numbered draw/hide protocol, acknowledged asynchronous
+  updates, and semantic fallback/recovery on helper failure.
+- Explicit PowerShell/MSVC build path and source-only package recipes.
+
 ## 0.3.1
 
 - Refresh native PGTK geometry when GTK's backing scale changes even if

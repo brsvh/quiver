@@ -26,7 +26,7 @@
 ;; Quiver draws transient arrows from definitions to their references
 ;; using semantic information from Eglot, lsp-mode or Emacs's built-in
 ;; Lisp scope analyzer.  Native graphical arrows use macOS NS, Linux X11,
-;; or Linux Wayland/PGTK; other builds use a highlighting-only fallback.
+;; Linux Wayland/PGTK, or Windows; other builds use highlights.
 ;;
 ;; Enable the corresponding provider in its mode hook, or invoke one of
 ;; the provider enable commands in an existing source buffer.  The native
@@ -520,13 +520,16 @@ A delayed callback for EXPECTED must not touch a replacement session."
                                   width height limit)))))
                   (setf (quiver--session-last-geometry session)
                         (list :clip clip :curves curves :source source))
-                  (if curves
-                      (quiver--paint clip curves
-                                     (quiver--style (window-frame window))
-                                     quiver-flip-y)
-                    (quiver--hide-surface))
-                  (setf (quiver--session-last-error session) nil)
-                  (quiver--notify-render-status session nil))))
+                  (let ((status (if curves
+                                    (quiver--paint clip curves
+                                                   (quiver--style (window-frame window))
+                                                   quiver-flip-y)
+                                  (quiver--hide-surface))))
+                    (setf (quiver--session-last-error session) nil)
+                    ;; Asynchronous renderers keep fallback highlights until
+                    ;; their current generation is actually acknowledged.
+                    (unless (eq status :pending)
+                      (quiver--notify-render-status session nil))))))
           (error (quiver--render-failed session err)))))))
 
 (defun quiver--queue (&rest _)
