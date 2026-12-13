@@ -1,6 +1,7 @@
 ;;; fixture.el --- Native Win32 GUI probe fixture -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 (require 'quiver)
+(load (expand-file-name "tests/quiver-visible-fixture.el" quiver--directory) nil t)
 (require 'json)
 
 (defvar quiver-win32-output (getenv "QUIVER_PROBE_OUTPUT"))
@@ -196,14 +197,14 @@
                          quiver-win32-splits)))))))
 
 (defun quiver-win32-multi-draw ()
-  "Attach both installed renderer instances without selecting either split."
-  (dolist (entry quiver-win32-splits)
-    (quiver--draw-session (car entry) (nth 2 entry) (list (nth 3 entry)))))
+  "Activate both splits through the public visible semantic scope."
+  (quiver-visible-test-enable
+   (mapcar (lambda (entry) (list (car entry) (nth 2 entry) (nth 3 entry)))
+           quiver-win32-splits)))
 
 (defun quiver-win32-multi-clear-first ()
-  "Clear only the first split's renderer."
-  (quiver--clear-session
-   (quiver--session-for-window (caar quiver-win32-splits))))
+  "Disable semantic mode only in the first split's document."
+  (quiver-visible-test-disable (cadar quiver-win32-splits)))
 
 (defun quiver-win32-multi-narrow-first ()
   "Update one split's buffer-local stroke without changing its sibling."
@@ -230,11 +231,18 @@
              (mapcar
               (lambda (entry)
                 (let* ((window (car entry))
+                       (state (quiver--controller-for-window window))
                        (session (quiver--session-for-window window))
                        (info (and session
                                   (funcall (quiver--renderer-inspect
                                             (quiver--session-renderer session))))))
                   (list :active (if session t :false)
+                        :controller (if state t :false)
+                        :ready (if (quiver-visible-test-ready window) t :false)
+                        :requests (with-current-buffer (cadr entry) quiver--requests)
+                        :overlays (if state (length (quiver--controller-overlays state)) 0)
+                        :error (if (and state (quiver--controller-render-error state))
+                                   (error-message-string (quiver--controller-render-error state)) "")
                         :selected (if (eq window (selected-window)) t :false)
                         :point (window-point window)
                         :worker (or (plist-get info :worker) 0)
@@ -252,8 +260,11 @@
 
 (defun quiver-win32-multi-cleanup ()
   "Remove both test sessions and restore the original fixture."
-  (quiver-clear)
   (let ((buffers (mapcar #'cadr quiver-win32-splits)))
+    (mapc #'quiver-visible-test-disable buffers)
+    (unless (and (null quiver--sessions) (null quiver--controllers))
+      (error "Semantic split cleanup left live owners"))
+    (setq quiver-window-scope 'selected)
     (setq quiver-win32-splits nil)
     (with-selected-frame quiver-win32-frame
       (select-window (frame-selected-window quiver-win32-frame))

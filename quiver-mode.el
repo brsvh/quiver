@@ -126,6 +126,7 @@ can use it to identify a connection or a semantic revision.")
   "Alist of live window identities and their semantic controllers.")
 (defvar quiver--managed-buffers nil)
 (defvar quiver--observe-timer nil)
+(defvar quiver--focus-recheck-timer nil)
 (defvar quiver--hover-timer nil)
 (defvar quiver--hover-interval nil)
 (defvar quiver--hover-owner nil)
@@ -707,6 +708,36 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
           (setf (quiver--controller-timer next)
                 (quiver--schedule-request next)))))))
 
+(defun quiver--cancel-focus-recheck ()
+  "Cancel the deferred X11 focus reconciliation."
+  (when (timerp quiver--focus-recheck-timer)
+    (cancel-timer quiver--focus-recheck-timer))
+  (setq quiver--focus-recheck-timer nil))
+
+(defun quiver--focus-recheck ()
+  "Reconcile a previously ambiguous X11 focus transition."
+  (setq quiver--focus-recheck-timer nil)
+  (when quiver--managed-buffers
+    (quiver--observe)))
+
+(defun quiver--sync-focus-recheck ()
+  "Recheck only while X11 focus events and the WM active client disagree.
+The WM property can settle after a focus notification.  A single
+coalesced timer observes that transition even if no further input
+arrives.  There is no focus polling in ordinary steady state."
+  (let ((frame (selected-frame)))
+    (if (and quiver--controllers
+             (not (active-minibuffer-window))
+             (frame-live-p frame)
+             (eq (window-system frame) 'x)
+             (eq (frame-visible-p frame) t)
+             (not (frame-focus-state frame))
+             (quiver--x11-active-client-p frame))
+        (unless (timerp quiver--focus-recheck-timer)
+          (setq quiver--focus-recheck-timer
+                (run-at-time .2 nil #'quiver--focus-recheck)))
+      (quiver--cancel-focus-recheck))))
+
 (defun quiver--observe (&rest _)
   "Reconcile eligible window queries; leave geometry to the renderer."
   (quiver--hover-sync)
@@ -727,10 +758,11 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
         ;; Cancellation may have invoked a provider callback or changed
         ;; window state.  Revalidate before installing a replacement.
         (when-let* ((query (quiver--snapshot (car entry))))
-          (quiver--start-controller query))))))
+          (quiver--start-controller query)))))
+  (quiver--sync-focus-recheck))
 
 (defun quiver--schedule-observe (&rest _)
-  "Observe window changes outside redisplay hooks."
+  "Observe window and scroll changes outside redisplay hooks."
   (when (and quiver--managed-buffers (not (timerp quiver--observe-timer)))
     (setq quiver--observe-timer
           (run-at-time 0 nil #'quiver--run-observe))))
@@ -782,8 +814,10 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
       (quiver--schedule-observe)
     (remove-hook 'post-command-hook #'quiver--post-command)
     (quiver--hover-stop)
+    (quiver--cancel-focus-recheck)
     (remove-hook 'after-save-hook #'quiver--file-saved)
     (remove-hook 'window-state-change-functions #'quiver--schedule-observe)
+    (remove-hook 'window-scroll-functions #'quiver--schedule-observe)
     (remove-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
     (remove-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
     (remove-hook 'minibuffer-exit-hook #'quiver--schedule-observe)
@@ -807,6 +841,10 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
         (add-hook 'post-command-hook #'quiver--post-command)
         (add-hook 'after-save-hook #'quiver--file-saved)
         (add-hook 'window-state-change-functions #'quiver--schedule-observe)
+        ;; Scroll hooks report point/start changes that do not necessarily
+        ;; produce a window-state-change notification or an editor command.
+        ;; Reconcile later, outside the redisplay callback.
+        (add-hook 'window-scroll-functions #'quiver--schedule-observe)
         (add-hook 'delete-frame-functions #'quiver--semantic-frame-deleted)
         (add-hook 'minibuffer-setup-hook #'quiver--schedule-observe)
         (add-hook 'minibuffer-exit-hook #'quiver--schedule-observe)

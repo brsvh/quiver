@@ -447,13 +447,54 @@ Count whether the native layer changed."
     (and (window-live-p window) (buffer-live-p buffer)
          (eq (window-buffer window) buffer))))
 
+(declare-function x-window-property "xfns.c"
+                  (prop &optional frame type source delete-p vector-ret-p))
+
+(defun quiver--x11-window-number (value)
+  "Normalize VALUE from an X window ID or a single WINDOW property."
+  (let ((id (cond
+             ((integerp value) value)
+             ((stringp value)
+              (let ((number (string-to-number value)))
+                (and (integerp number)
+                     (equal value (number-to-string number))
+                     number)))
+             ((and (vectorp value) (= (length value) 1))
+              (quiver--x11-window-number (aref value 0)))
+             ;; On narrow builds a 32-bit X value may be represented
+             ;; as its high and low 16-bit integer halves.
+             ((and (consp value)
+                   (natnump (car value)) (natnump (cdr value))
+                   (<= (car value) #xffff) (<= (cdr value) #xffff))
+              (+ (ash (car value) 16) (cdr value))))))
+    (when (and id (< 0 id) (<= id #xffffffff)) id)))
+
+(defun quiver--x11-active-client-p (frame)
+  "Whether the X11 window manager still identifies FRAME as active.
+Temporary input grabs can produce focus-out events without changing
+the active client.  Consult the EWMH root WINDOW property on FRAME's
+own display; missing or invalid information does not override focus loss."
+  (and (eq (window-system frame) 'x)
+       (not (frame-parent frame))
+       (fboundp 'x-window-property)
+       (condition-case nil
+           (let ((outer (quiver--x11-window-number
+                         (frame-parameter frame 'outer-window-id)))
+                 (active (quiver--x11-window-number
+                          (x-window-property "_NET_ACTIVE_WINDOW"
+                                             frame "WINDOW" 0 nil t))))
+             (and outer active (= outer active)))
+         (error nil))))
+
 (defun quiver--frame-active-p (frame)
   "Whether FRAME is eligible for automatic annotations.
-An unknown focus state is not evidence of focus loss."
+An unknown focus state is not evidence of focus loss.  On X11, an
+explicitly active WM client can corroborate focus during a transient grab."
   (and (frame-live-p frame)
        (or (not (display-graphic-p frame))
            (and (eq (frame-visible-p frame) t)
-                (frame-focus-state frame)))))
+                (or (frame-focus-state frame)
+                    (quiver--x11-active-client-p frame))))))
 
 (defcustom quiver-window-scope 'selected
   "Choose which windows receive automatic semantic annotations.

@@ -39,8 +39,9 @@ def delta(first, second, rect):
 before, both = image("before"), image("overlay")
 selected, narrow, restored = (image(x) for x in ("selected", "narrow", "restored"))
 scrolled, returned = (image(x) for x in ("scrolled", "scroll-restored"))
+recovered = image("recovered")
 after_first, after = (image(x) for x in ("after-first", "after"))
-for im in (both, selected, narrow, restored, scrolled, returned, after_first, after):
+for im in (both, selected, narrow, restored, scrolled, returned, recovered, after_first, after):
     assert im.size == before.size
 
 # Verify each complete curve independently with the same strict Cairo
@@ -78,6 +79,8 @@ unchanged(both, restored, b, "Sibling changed on style restore")
 unchanged(both, scrolled, a, "Sibling changed when second split scrolled")
 unchanged(both, returned, a, "First stroke changed on scroll restoration")
 unchanged(both, returned, b, "Second stroke did not restore after scroll")
+unchanged(both, recovered, a, "First stroke did not recover after native binding loss")
+unchanged(both, recovered, b, "Sibling changed during native recovery")
 unchanged(before, after_first, a, "First stroke remained after targeted detach")
 unchanged(both, after_first, b, "Sibling changed on targeted detach")
 unchanged(before, after, a, "First clip retained residual pixels")

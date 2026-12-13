@@ -1,6 +1,7 @@
 ;;; quiver-x11-multi-smoke.el --- Real X11 split surface isolation -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 (require 'quiver)
+(load (expand-file-name "tests/quiver-visible-fixture.el" quiver--directory) nil t)
 (require 'json)
 (require 'cl-lib)
 
@@ -10,6 +11,13 @@
   (if (equal (getenv "QUIVER_PROBE_EXPECT") "alpha") 'alpha 'binary))
 (defvar quiver-multi-frame nil)
 (defvar quiver-multi-entries nil)
+(defvar quiver-multi-deadline nil)
+(defvar quiver-multi-document-specs nil)
+(defvar quiver-multi-document-sessions nil)
+(defvar quiver-multi-document-left-id nil)
+(defvar quiver-multi-focus-client nil)
+(defvar quiver-multi-focus-window nil)
+(defvar quiver-multi-pre-focus-ids nil)
 
 (cl-defstruct quiver-multi-entry
   window buffer source target session original)
@@ -59,6 +67,7 @@
                  (equal (plist-get original :worker) (plist-get now :worker))
                  (equal (plist-get original :serial) (plist-get now :serial)))
       (error "Sibling surface changed: %S -> %S" original now))
+    (quiver-visible-test-assert (quiver-multi-entry-session entry) 1)
     now))
 
 (defun quiver-multi-window-exists-p (id)
@@ -91,7 +100,50 @@
     (make-quiver-multi-entry :window window :buffer buffer
                              :source source :target target)))
 
-(defun quiver-multi-click (entry)
+(defun quiver-multi-state-summary ()
+  "Record actual input and semantic state without modifying it."
+  (list :focus (frame-focus-state quiver-multi-frame)
+        :wm-active (quiver--x11-active-client-p quiver-multi-frame)
+        :selected-frame (eq (selected-frame) quiver-multi-frame)
+        :minibuffer (and (active-minibuffer-window) t)
+        :scope quiver-window-scope
+        :current-buffer (buffer-name)
+        :command this-command
+        :tracking track-mouse
+        :generation quiver--workspace-generation
+        :windows
+        (mapcar
+         (lambda (entry)
+           (let* ((window (quiver-multi-entry-window entry))
+                  (state (quiver--controller-for-window window))
+                  (query (and state (quiver--controller-query state))))
+             (list :window window
+                   :point (and (window-live-p window) (window-point window))
+                   :query-position (and query (quiver-query-position query))
+                   :definition (and state (quiver--controller-result state)
+                                    (quiver-result-definition
+                                     (quiver--controller-result state)))
+                   :target (quiver-multi-entry-target entry)
+                   :controller (and state t)
+                   :old-session-owned (quiver--session-owned-p
+                                       (quiver-multi-entry-session entry)))))
+         quiver-multi-entries)))
+
+(defun quiver-multi-trace-match (function state query)
+  "Log a failed reconciliation, preserving the original predicate."
+  (let ((matched (funcall function state query)))
+    (unless matched
+      (let ((old (quiver--controller-query state)))
+        (quiver-multi-log "Semantic retirement: old position=%S tick=%S generation=%S; new position=%S tick=%S generation=%S; %S"
+                          (quiver-query-position old) (quiver-query-tick old)
+                          (quiver-query-generation old)
+                          (and query (quiver-query-position query))
+                          (and query (quiver-query-tick query))
+                          (and query (quiver-query-generation query))
+                          (quiver-multi-state-summary))))
+    matched))
+
+(defun quiver-multi-click (entry next-stage)
   (let* ((window (quiver-multi-entry-window entry))
          (buffer (quiver-multi-entry-buffer entry))
          (edges (window-inside-pixel-edges window))
@@ -105,9 +157,11 @@
            "xdotool" "mousemove" "--window"
            (format "%s" (frame-parameter quiver-multi-frame 'window-id))
            (number-to-string (+ (car edges) (floor (+ (car rect) 2))))
-           (number-to-string (+ (cadr edges) (floor (/ (+ (nth 1 rect) (nth 3 rect)) 2))))
-           "click" "1"))
-      (quiver--free-range range))))
+           (number-to-string (+ (cadr edges) (floor (/ (+ (nth 1 rect) (nth 3 rect)) 2))))))
+      (quiver--free-range range))
+    ;; Allow the window manager and Emacs to process motion before press,
+    ;; as in the nested Wayland physical input fixture.
+    (run-at-time .2 nil #'quiver-multi-step (list 'pointer-down next-stage))))
 
 (defun quiver-multi-check-click (entry)
   (let ((window (quiver-multi-entry-window entry))
@@ -135,6 +189,80 @@
                    (quiver--style quiver-multi-frame))
           :mode (symbol-name quiver-multi-expected)
           :placement (symbol-name (plist-get info :placement)))))
+
+(defun quiver-multi-prepare-same-document ()
+  "Show separate bindings in two views of one actual document."
+  (let* ((a (car quiver-multi-entries))
+         (b (cadr quiver-multi-entries))
+         (left (quiver-multi-entry-window a))
+         (right (quiver-multi-entry-window b))
+         (buffer (quiver-multi-entry-buffer a))
+         (text (with-current-buffer (quiver-multi-entry-buffer b)
+                 (buffer-substring-no-properties (point-min) (point-max))))
+         offset)
+    (with-current-buffer buffer
+      (save-excursion
+        (goto-char (point-max))
+        (insert "\n\n")
+        (setq offset (1- (point)))
+        (insert text))
+      (set-buffer-modified-p nil))
+    (cl-labels ((shift (range)
+                  (cons (+ offset (car range)) (+ offset (cdr range)))))
+      (setq quiver-multi-document-specs
+            (list (list left (quiver-multi-entry-source a)
+                        (quiver-multi-entry-target a))
+                  (list right (shift (quiver-multi-entry-source b))
+                        (shift (quiver-multi-entry-target b))))))
+    (set-window-buffer right buffer)
+    (set-window-point right (car (nth 1 (cadr quiver-multi-document-specs))))
+    (set-window-start right (1+ offset))
+    (set-window-point left (car (quiver-multi-entry-source a)))
+    (set-window-start left 1)
+    (select-window right)
+    (redisplay t)
+    (quiver-visible-test-enable quiver-multi-document-specs)
+    (setq quiver-multi-deadline (+ (float-time) 10))
+    (run-at-time .25 nil #'quiver-multi-step 'same-document)))
+
+(defun quiver-multi-document-ready ()
+  (mapcar (lambda (spec) (quiver-visible-test-ready (car spec)))
+          quiver-multi-document-specs))
+
+(defun quiver-multi-document-assert (sessions)
+  "Check both accepted identities and the shared document request count."
+  (unless (and (cl-every #'identity sessions)
+               (= 2 (length quiver--sessions))
+               (= 2 (length quiver--controllers))
+               (not (eq (car sessions) (cadr sessions))))
+    (error "Same-document split ownership is not independent"))
+  (cl-mapc
+   (lambda (session spec)
+     (quiver-visible-test-assert session 2)
+     (let* ((state (quiver--controller-for-window (car spec)))
+            (result (quiver--controller-result state))
+            (info (funcall (quiver--renderer-inspect
+                            (quiver--session-renderer session)))))
+       (unless (and (equal (quiver-result-definition result) (nth 1 spec))
+                    (equal (quiver-result-references result) (list (nth 2 spec)))
+                    (plist-get info :mapped)
+                    (> (or (plist-get info :window) 0) 0))
+         (error "Wrong same-document binding or surface: %S %S" result info))))
+   sessions quiver-multi-document-specs)
+  (unless (eq (selected-window) (car (cadr quiver-multi-document-specs)))
+    (error "Acquiring another drawing selected its window")))
+
+(defun quiver-multi-native-id (session)
+  "Return SESSION's actual X window identity."
+  (plist-get (funcall (quiver--renderer-inspect
+                        (quiver--session-renderer session))) :window))
+
+(defun quiver-multi-stop-focus-client ()
+  "Clean up only the external client started by this test."
+  (when (and quiver-multi-focus-client
+             (process-live-p quiver-multi-focus-client))
+    (delete-process quiver-multi-focus-client))
+  (setq quiver-multi-focus-client nil))
 
 (defun quiver-multi-step (stage)
   (condition-case err
@@ -165,15 +293,37 @@
          (redisplay t)
          (run-at-time .5 nil #'quiver-multi-step 'draw))
         ('draw
+         ;; Automatic rendering is focus-sensitive. Activate the actual
+         ;; WM client before taking the baseline and enabling the mode.
+         (quiver-multi-run "xdotool" "windowactivate" "--sync"
+                           (format "%s" (frame-parameter quiver-multi-frame 'outer-window-id)))
          (quiver-multi-run "xdotool" "mousemove" "10" "10")
+         (advice-add 'quiver--controller-matches-query-p :around #'quiver-multi-trace-match)
          (quiver-multi-shot "before")
-         (dolist (entry quiver-multi-entries)
-           (setf (quiver-multi-entry-session entry)
-                 (quiver--draw-session (quiver-multi-entry-window entry)
-                                        (quiver-multi-entry-source entry)
-                                        (list (quiver-multi-entry-target entry))))
-           (quiver--refresh (quiver-multi-entry-session entry)))
-         (run-at-time .5 nil #'quiver-multi-step 'both))
+         (quiver-visible-test-enable
+          (mapcar (lambda (entry)
+                    (list (quiver-multi-entry-window entry)
+                          (quiver-multi-entry-source entry)
+                          (quiver-multi-entry-target entry)))
+                  quiver-multi-entries))
+         (setq quiver-multi-deadline (+ (float-time) 10))
+         (run-at-time .2 nil #'quiver-multi-step 'await-semantic))
+        ('await-semantic
+         (let ((sessions (mapcar (lambda (entry)
+                                  (quiver-visible-test-ready
+                                   (quiver-multi-entry-window entry)))
+                                quiver-multi-entries)))
+           (cond
+            ((cl-every #'identity sessions)
+             (cl-mapc (lambda (entry session)
+                        (setf (quiver-multi-entry-session entry) session)
+                        (quiver-visible-test-assert session 1))
+                      quiver-multi-entries sessions)
+             (quiver-multi-log "Public visible scope acquired two semantic X11 drawings")
+             (run-at-time .5 nil #'quiver-multi-step 'both))
+            ((< (float-time) quiver-multi-deadline)
+             (run-at-time .1 nil #'quiver-multi-step 'await-semantic))
+            (t (error "Public semantic activation timed out: %S" quiver--controllers)))))
         ('both
          (dolist (entry quiver-multi-entries)
            (setf (quiver-multi-entry-original entry)
@@ -192,14 +342,22 @@
                                                  "tests/quiver-x11-multi-pixels.py"
                                                  quiver-multi-output "--stack"))
          (quiver-multi-shot "overlay")
-         (quiver-multi-click (car quiver-multi-entries))
-         (run-at-time .35 nil #'quiver-multi-step 'clicked-a))
+         (quiver-multi-click (car quiver-multi-entries) 'clicked-a))
+        (`(pointer-down ,next-stage)
+         (quiver-multi-log "Before physical press: %S" (quiver-multi-state-summary))
+         (quiver-multi-run "xdotool" "mousedown" "1")
+         (run-at-time .12 nil #'quiver-multi-step (list 'pointer-up next-stage)))
+        (`(pointer-up ,next-stage)
+         (quiver-multi-run "xdotool" "mouseup" "1")
+         (run-at-time .5 nil #'quiver-multi-step next-stage))
         ('clicked-a
          (quiver-multi-check-click (car quiver-multi-entries))
-         (quiver-multi-click (cadr quiver-multi-entries))
-         (run-at-time .35 nil #'quiver-multi-step 'clicked-b))
+         (quiver-multi-log "After first click: %S" (quiver-multi-state-summary))
+         (mapc #'quiver-multi-same-owner quiver-multi-entries)
+         (quiver-multi-click (cadr quiver-multi-entries) 'clicked-b))
         ('clicked-b
          (quiver-multi-check-click (cadr quiver-multi-entries))
+         (quiver-multi-log "After second click: %S" (quiver-multi-state-summary))
          (mapc #'quiver-multi-same-owner quiver-multi-entries)
          (quiver-multi-log "X11 simultaneous physical clicks passed")
          (quiver-multi-run "xdotool" "mousemove" "10" "10")
@@ -250,13 +408,17 @@
                         (not (equal (plist-get info :worker)
                                     (plist-get original :worker))))
              (error "Binary fallback did not own a new compositor worker: %S" info)))
+         (quiver-visible-test-assert
+          (quiver-multi-entry-session (car quiver-multi-entries)) 1)
          (quiver-multi-shot "fallback")
-         (quiver-multi-log "X11 alpha worker loss isolated to first split")
+         (quiver-multi-log "X11 alpha worker loss isolated to first split without a semantic requery")
          (run-at-time .1 nil #'quiver-multi-step 'clear-first))
         ('clear-first
          (let* ((a (car quiver-multi-entries))
                 (id (plist-get (quiver-multi-native a) :window)))
-           (quiver--clear-session (quiver-multi-entry-session a))
+           (quiver-visible-test-disable (quiver-multi-entry-buffer a))
+           (when (quiver--controller-for-window (quiver-multi-entry-window a))
+             (error "Disabling first split retained its semantic controller"))
            (quiver-multi-await (lambda () (not (quiver-multi-window-exists-p id)))
                                "first native surface destruction")
            (quiver-multi-same-owner (cadr quiver-multi-entries)))
@@ -265,26 +427,150 @@
          (quiver-multi-shot "after-first")
          (let ((id (plist-get (quiver-multi-same-owner
                                (cadr quiver-multi-entries)) :window)))
-           (quiver-clear)
+           (quiver-visible-test-disable
+            (quiver-multi-entry-buffer (cadr quiver-multi-entries)))
            (quiver-multi-await (lambda () (not (quiver-multi-window-exists-p id)))
                                "last native surface destruction"))
-         (unless (null quiver--sessions) (error "Native drawing registry not empty"))
+         (unless (and (null quiver--sessions) (null quiver--controllers))
+           (error "Native or semantic drawing registry not empty"))
          (run-at-time .5 nil #'quiver-multi-step 'finish))
         ('finish
          (quiver-multi-shot "after")
          (quiver-multi-log "%s" (quiver-multi-run "python3"
                                                  "tests/quiver-x11-multi-pixels.py"
                                                  quiver-multi-output))
-         (quiver-multi-log "X11 simultaneous %s split surface isolation passed"
+         (quiver-multi-log "X11 simultaneous %s split semantic activation and isolation passed"
                            quiver-multi-expected)
-         (kill-emacs 0))
+         (quiver-multi-prepare-same-document))
+        ('same-document
+         (let ((sessions (quiver-multi-document-ready)))
+           (cond
+            ((cl-every #'identity sessions)
+             (quiver-multi-document-assert sessions)
+             (setq quiver-multi-document-sessions sessions)
+             (quiver-multi-shot "same-document")
+             ;; Explicit configuration changes are observed on the next
+             ;; normal reconciliation; no provider request is needed.
+             (setq quiver-window-scope 'selected)
+             (quiver--schedule-observe)
+             (run-at-time .75 nil #'quiver-multi-step 'same-selected))
+            ((< (float-time) quiver-multi-deadline)
+             (run-at-time .1 nil #'quiver-multi-step 'same-document))
+            (t (error "Same-document semantic activation timed out")))))
+        ('same-selected
+         (let* ((a (car quiver-multi-document-sessions))
+                (b (cadr quiver-multi-document-sessions))
+                (left (quiver--session-window a)))
+           (unless (and (not (quiver--controller-for-window left))
+                        (not (quiver--session-owned-p a))
+                        (= 1 (length quiver--sessions)))
+             (error "Selected scope retained the background binding"))
+           (quiver-visible-test-assert b 2)
+           (setq quiver-window-scope 'visible
+                 quiver-multi-deadline (+ (float-time) 10))
+           (quiver--schedule-observe)
+           (run-at-time .25 nil #'quiver-multi-step 'same-visible)))
+        ('same-visible
+         (let ((sessions (quiver-multi-document-ready)))
+           (cond
+            ((cl-every #'identity sessions)
+             (quiver-multi-document-assert sessions)
+             (unless (and (not (eq (car sessions) (car quiver-multi-document-sessions)))
+                          (eq (cadr sessions) (cadr quiver-multi-document-sessions)))
+               (error "Scope transition replaced the selected session"))
+             (setq quiver-multi-document-sessions sessions
+                   quiver-multi-pre-focus-ids (mapcar #'quiver-multi-native-id sessions)
+                   quiver-multi-focus-client
+                   (make-process :name "quiver-focus-client" :buffer nil
+                                 :command '("xmessage" "-title" "Quiver focus probe"
+                                            "-geometry" "200x80+1100+30"
+                                            "External focus target")
+                                 :noquery t)
+                   quiver-multi-deadline (+ (float-time) 10))
+             (run-at-time .2 nil #'quiver-multi-step 'focus-away))
+            ((< (float-time) quiver-multi-deadline)
+             (run-at-time .1 nil #'quiver-multi-step 'same-visible))
+            (t (error "Visible scope did not restore a cached binding")))))
+        ('focus-away
+         (let ((id (ignore-errors
+                     (quiver-multi-run "xdotool" "search" "--name"
+                                       "^Quiver focus probe$"))))
+           (cond
+            ((and id (not (string-empty-p id)))
+             (setq quiver-multi-focus-window (car (split-string id "\n" t)))
+             (quiver-multi-run "xdotool" "windowactivate" "--sync"
+                               quiver-multi-focus-window)
+             (run-at-time .25 nil #'quiver-multi-step 'focus-cleared))
+            ((< (float-time) quiver-multi-deadline)
+             (run-at-time .1 nil #'quiver-multi-step 'focus-away))
+            (t (error "External focus client did not map")))))
+        ('focus-cleared
+         ;; An actual switch to another X client must still retire every
+         ;; automatic surface, not merely hide it or keep the focus timer.
+         (cond
+          ((and (not (frame-focus-state quiver-multi-frame))
+                (not (quiver--x11-active-client-p quiver-multi-frame))
+                (null quiver--controllers)
+                (null quiver--sessions)
+                (not quiver--focus-recheck-timer)
+                (cl-every (lambda (id) (not (quiver-multi-window-exists-p id)))
+                          quiver-multi-pre-focus-ids))
+           (quiver-multi-log "Genuine X11 application focus loss retired both semantic drawings")
+           (quiver-multi-run "xdotool" "windowactivate" "--sync"
+                             (format "%s" (frame-parameter quiver-multi-frame 'outer-window-id)))
+           (quiver-multi-stop-focus-client)
+           (setq quiver-multi-deadline (+ (float-time) 10))
+           (run-at-time .25 nil #'quiver-multi-step 'focus-restored))
+          ((< (float-time) quiver-multi-deadline)
+           (run-at-time .1 nil #'quiver-multi-step 'focus-cleared))
+          (t (error "Real focus loss did not retire both drawings: %S"
+                    (quiver-multi-state-summary)))))
+        ('focus-restored
+         (let ((sessions (quiver-multi-document-ready)))
+           (cond
+            ((cl-every #'identity sessions)
+             (quiver-multi-document-assert sessions)
+             (when (cl-some #'quiver--session-owned-p quiver-multi-document-sessions)
+               (error "Retired drawing regained ownership on focus return"))
+             (quiver-multi-log "X11 focus return restored both cached bindings without new queries")
+             (setq quiver-multi-document-sessions sessions
+                   quiver-multi-document-left-id
+                   (quiver-multi-native-id (car sessions)))
+             (delete-window (quiver--session-window (car sessions)))
+             (redisplay t)
+             (setq quiver-multi-deadline (+ (float-time) 10))
+             (run-at-time .5 nil #'quiver-multi-step 'same-deleted))
+            ((< (float-time) quiver-multi-deadline)
+             (run-at-time .1 nil #'quiver-multi-step 'focus-restored))
+            (t (error "Focus return did not restore cached drawings")))))
+        ('same-deleted
+         (let ((a (car quiver-multi-document-sessions))
+               (b (cadr quiver-multi-document-sessions)))
+           (cond
+            ((and (not (quiver--session-owned-p a))
+                  (not (quiver-multi-window-exists-p quiver-multi-document-left-id))
+                  (= 1 (length quiver--controllers))
+                  (eq b (quiver-visible-test-ready (quiver--session-window b))))
+             (quiver-visible-test-assert b 2)
+             (quiver-multi-shot "same-document-survivor")
+             (quiver-visible-test-disable (quiver--session-buffer b))
+             (unless (and (null quiver--sessions) (null quiver--controllers))
+               (error "Same-document cleanup retained owners"))
+             (quiver-multi-log "X11 same-document distinct bindings, scope/cache transitions and split deletion passed")
+             (kill-emacs 0))
+            ((< (float-time) quiver-multi-deadline)
+             (run-at-time .1 nil #'quiver-multi-step 'same-deleted))
+            (t (error "Deleting one split did not preserve its sibling")))))
         (_ (error "Unknown test stage %S" stage)))
     (error
      (quiver-multi-log "X11 multi-window failure at %S: %S" stage err)
+     (quiver-multi-log "Semantic input diagnostics: %S"
+                       (ignore-errors (quiver-multi-state-summary)))
      (dolist (entry quiver-multi-entries)
        (when (quiver-multi-entry-session entry)
          (quiver-multi-log "Native diagnostics: %S"
                            (ignore-errors (quiver-multi-native entry)))))
+     (ignore-errors (quiver-multi-stop-focus-client))
      (ignore-errors (quiver-clear))
      (kill-emacs 1))))
 

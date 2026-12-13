@@ -1,6 +1,7 @@
 ;;; quiver-pgtk-native-smoke.el --- Real native Wayland integration test -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 (require 'quiver)
+(load (expand-file-name "tests/quiver-visible-fixture.el" quiver--directory) nil t)
 (require 'quiver-mode)
 (require 'json)
 
@@ -38,6 +39,9 @@
 (defvar quiver-pgtk-test-split-target-b nil)
 (defvar quiver-pgtk-test-split-scroll-b nil)
 (defvar quiver-pgtk-test-split-info nil)
+(defvar quiver-pgtk-test-split-deadline nil)
+(defvar quiver-pgtk-test-split-recovery-controller nil)
+(defvar quiver-pgtk-test-split-recovery-result nil)
 
 (defun quiver-pgtk-test-inspect ()
   "Inspect the current instance or the last retired test binding."
@@ -206,6 +210,7 @@
                  (equal (plist-get geometry :clip) expected)
                  (= 1 (length (plist-get geometry :curves))))
       (error "Split did not paint independently: %S %S" info geometry))
+    (quiver-visible-test-assert session)
     info))
 
 (defun quiver-pgtk-test-split-record (session)
@@ -675,15 +680,27 @@
          (quiver-pgtk-test-prepare-splits))
         ('multi-baseline
          (quiver-pgtk-test-shot "multi-before")
-         (setq quiver-pgtk-test-split-session-a
-               (quiver--draw-session (car quiver-pgtk-test-splits)
-                                     quiver-pgtk-test-source
-                                     (list quiver-pgtk-test-target))
-               quiver-pgtk-test-split-session-b
-               (quiver--draw-session (cadr quiver-pgtk-test-splits)
-                                     quiver-pgtk-test-split-source-b
-                                     (list quiver-pgtk-test-split-target-b)))
-         (quiver-pgtk-test-next 'multi-drawn))
+         (quiver-visible-test-enable
+          (list (list (car quiver-pgtk-test-splits)
+                      quiver-pgtk-test-source quiver-pgtk-test-target)
+                (list (cadr quiver-pgtk-test-splits)
+                      quiver-pgtk-test-split-source-b quiver-pgtk-test-split-target-b)))
+         (setq quiver-pgtk-test-split-deadline (+ (float-time) 10))
+         (quiver-pgtk-test-next 'multi-await))
+        ('multi-await
+         (let ((a (quiver-visible-test-ready (car quiver-pgtk-test-splits)))
+               (b (quiver-visible-test-ready (cadr quiver-pgtk-test-splits))))
+           (cond
+            ((and a b)
+             (setq quiver-pgtk-test-split-session-a a
+                   quiver-pgtk-test-split-session-b b)
+             (quiver-visible-test-assert a 1)
+             (quiver-visible-test-assert b 1)
+             (quiver-pgtk-test-log "Public visible scope acquired two semantic PGTK drawings")
+             (quiver-pgtk-test-next 'multi-drawn))
+            ((< (float-time) quiver-pgtk-test-split-deadline)
+             (quiver-pgtk-test-next 'multi-await))
+            (t (error "Public semantic activation timed out: %S" quiver--controllers)))))
         ('multi-drawn
          (let* ((a quiver-pgtk-test-split-session-a)
                 (b quiver-pgtk-test-split-session-b))
@@ -707,7 +724,9 @@
                                      quiver-pgtk-test-split-target-b)
          (quiver-pgtk-test-split-drawn quiver-pgtk-test-split-session-a)
          (quiver-pgtk-test-split-drawn quiver-pgtk-test-split-session-b)
-         (quiver-pgtk-test-log "Two simultaneous PGTK physical clicks passed")
+         (quiver-visible-test-assert quiver-pgtk-test-split-session-a 1)
+         (quiver-visible-test-assert quiver-pgtk-test-split-session-b 1)
+         (quiver-pgtk-test-log "Two simultaneous PGTK physical clicks passed without requerying")
          (quiver-pgtk-test-park-pointer)
          (quiver-pgtk-test-next 'multi-selected))
         ('multi-selected
@@ -729,23 +748,97 @@
          (let ((window (cadr quiver-pgtk-test-splits)))
            (set-window-point window quiver-pgtk-test-split-scroll-b)
            (set-window-start window quiver-pgtk-test-split-scroll-b))
+         (setq quiver-pgtk-test-split-deadline (+ (float-time) 10))
          (quiver-pgtk-test-next 'multi-scrolled))
         ('multi-scrolled
-         (let ((info (quiver-pgtk-test-session-info quiver-pgtk-test-split-session-b)))
-           (unless (and (plist-get info :bound) (not (plist-get info :active))
-                        (quiver--session-owned-p quiver-pgtk-test-split-session-b))
-             (error "Scrolling one split did not hide only its geometry: %S" info)))
-         (quiver-pgtk-test-split-drawn quiver-pgtk-test-split-session-a)
-         (quiver-pgtk-test-shot "multi-scrolled")
-         (let ((window (cadr quiver-pgtk-test-splits)))
-           (set-window-point window (car quiver-pgtk-test-split-source-b))
-           (set-window-start window 1))
-         (quiver-pgtk-test-next 'multi-scroll-restored))
+         ;; Moving point to unrelated text while scrolling retires that
+         ;; binding, rather than just hiding a pinned manual drawing.
+         (quiver-visible-test-assert quiver-pgtk-test-split-session-a 1)
+         (let* ((window (cadr quiver-pgtk-test-splits))
+                (state (quiver--controller-for-window window))
+                (info (quiver-pgtk-test-session-info quiver-pgtk-test-split-session-b)))
+           (cond
+            ((and state (quiver--controller-completed state)
+                  (not (quiver--controller-result state))
+                  (not (quiver--session-for-window window))
+                  (not (plist-get info :bound)))
+             (quiver-pgtk-test-shot "multi-scrolled")
+             (set-window-point window (car quiver-pgtk-test-split-source-b))
+             (set-window-start window 1)
+             (setq quiver-pgtk-test-split-deadline (+ (float-time) 10))
+             (quiver-pgtk-test-next 'multi-scroll-restored))
+            ((< (float-time) quiver-pgtk-test-split-deadline)
+             (quiver-pgtk-test-next 'multi-scrolled))
+            (t (error "Scrolling did not retire just one semantic binding: point=%S query=%S requests=%S observer=%S native=%S"
+                      (window-point window)
+                      (and state (quiver--controller-query state))
+                      (with-current-buffer (window-buffer window) quiver--requests)
+                      quiver--observe-timer info)))))
         ('multi-scroll-restored
+         (quiver-visible-test-assert quiver-pgtk-test-split-session-a 1)
+         (let ((new (quiver-visible-test-ready (cadr quiver-pgtk-test-splits))))
+           (cond
+            (new
+             (when (eq new quiver-pgtk-test-split-session-b)
+               (error "Restored split reused its retired session"))
+             (setq quiver-pgtk-test-split-session-b new)
+             (quiver-visible-test-assert new 2)
+             (quiver-pgtk-test-split-drawn new)
+             (quiver-pgtk-test-shot "multi-scroll-restored")
+             ;; Detach A's real native widget binding while B is selected.
+             ;; Its automatic retry must leave B and the accepted result intact.
+             (unless (eq (selected-window) (cadr quiver-pgtk-test-splits))
+               (error "Expected the other split to remain selected"))
+             (setq quiver-pgtk-test-split-recovery-controller
+                   (quiver--controller-for-window (car quiver-pgtk-test-splits))
+                   quiver-pgtk-test-split-recovery-result
+                   (quiver--controller-result quiver-pgtk-test-split-recovery-controller)
+                   quiver-pgtk-test-split-deadline (+ (float-time) 10))
+             (funcall (quiver--renderer-clear
+                       (quiver--session-renderer quiver-pgtk-test-split-session-a)))
+             (run-at-time .05 nil #'quiver-pgtk-test-step 'multi-fallback))
+            ((< (float-time) quiver-pgtk-test-split-deadline)
+             (quiver-pgtk-test-next 'multi-scroll-restored))
+            (t (error "Cached binding did not restore after scroll")))))
+        ('multi-fallback
+         (quiver-visible-test-assert quiver-pgtk-test-split-session-b 2)
+         (let ((state (quiver--controller-for-window (car quiver-pgtk-test-splits))))
+           (unless (eq state quiver-pgtk-test-split-recovery-controller)
+             (error "Native loss changed the accepted controller"))
+           (cond
+            ((and (not (quiver--controller-native-ready state))
+                  (quiver--controller-render-error state)
+                  (= 2 (length (quiver--controller-overlays state))))
+             (with-current-buffer quiver-pgtk-test-buffer
+               (unless (= quiver--requests 1) (error "Fallback requeried the provider")))
+             (quiver-pgtk-test-log "Unselected PGTK split entered semantic highlight fallback")
+             (run-at-time .1 nil #'quiver-pgtk-test-step 'multi-recovered))
+            ((< (float-time) quiver-pgtk-test-split-deadline)
+             (run-at-time .05 nil #'quiver-pgtk-test-step 'multi-fallback))
+            (t (error "Unselected PGTK split did not enter fallback")))))
+        ('multi-recovered
+         (quiver-visible-test-assert quiver-pgtk-test-split-session-b 2)
+         (let* ((window (car quiver-pgtk-test-splits))
+                (state (quiver--controller-for-window window))
+                (new (quiver-visible-test-ready window)))
+           (unless (and (eq state quiver-pgtk-test-split-recovery-controller)
+                        (eq (quiver--controller-result state)
+                            quiver-pgtk-test-split-recovery-result))
+             (error "Native retry replaced accepted semantic state"))
+           (cond
+            ((and new (not (eq new quiver-pgtk-test-split-session-a)))
+             (setq quiver-pgtk-test-split-session-a new)
+             (quiver-visible-test-assert new 1)
+             (quiver-pgtk-test-next 'multi-recovery-capture))
+            ((< (float-time) quiver-pgtk-test-split-deadline)
+             (run-at-time .1 nil #'quiver-pgtk-test-step 'multi-recovered))
+            (t (error "Unselected PGTK split did not recover")))))
+        ('multi-recovery-capture
          (quiver-pgtk-test-split-drawn quiver-pgtk-test-split-session-a)
          (quiver-pgtk-test-split-drawn quiver-pgtk-test-split-session-b)
-         (quiver-pgtk-test-shot "multi-scroll-restored")
-         (quiver--clear-session quiver-pgtk-test-split-session-a)
+         (quiver-pgtk-test-shot "multi-recovered")
+         (quiver-pgtk-test-log "Unselected PGTK split recovered without requerying")
+         (quiver-visible-test-disable quiver-pgtk-test-buffer)
          (quiver-pgtk-test-next 'multi-first-cleared))
         ('multi-first-cleared
          (let ((info (quiver-pgtk-test-session-info quiver-pgtk-test-split-session-a)))
@@ -754,12 +847,13 @@
              (error "First split's native signals were not disconnected: %S" info)))
          (quiver-pgtk-test-split-drawn quiver-pgtk-test-split-session-b)
          (quiver-pgtk-test-shot "multi-after-first")
-         (quiver-clear)
+         (quiver-visible-test-disable quiver-pgtk-test-split-buffer-b)
          (quiver-pgtk-test-next 'multi-finished))
         ('multi-finished
          (let ((info (quiver-pgtk-test-session-info quiver-pgtk-test-split-session-b)))
-           (when (or quiver--sessions (plist-get info :bound) (plist-get info :active))
-             (error "Last split retained its native binding: %S" info)))
+           (when (or quiver--sessions quiver--controllers
+                     (plist-get info :bound) (plist-get info :active))
+             (error "Last split retained its semantic or native binding: %S" info)))
          (quiver-pgtk-test-shot "multi-after")
          (quiver-pgtk-test-log "%s"
            (quiver-pgtk-test-run "python3" "tests/quiver-pgtk-multi-pixels.py"

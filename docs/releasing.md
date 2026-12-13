@@ -32,7 +32,7 @@ make package-lint
 make melpa-smoke
 ```
 
-On macOS also run `make native-smoke` and `make ns-gui-smoke` using a graphical NS Emacs executable. The latter opens two splits; follow its prompts with `M-x quiver-ns-smoke-next` and verify visible arrows and physical clicks. The native layer and ABI tests alone do not validate the desktop. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). On Windows use
+On macOS also run `make native-smoke` and `make ns-gui-smoke` using a graphical NS Emacs executable. The latter opens two splits; click the two reference glyphs and follow its prompts with `F8` (on Macs with media keys, Fn+F8). Verify visible arrows and physical clicks. Do not use the minibuffer between stages: it deliberately suspends automatic annotations. The native layer and ABI tests alone do not validate the desktop. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). On Windows use
 `M-x quiver-build-native` or `build-windows.ps1` with the Visual C++
 x64 build tools and run the GUI checks described in the
 [Windows lab](windows-development.md). The MELPA smoke

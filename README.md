@@ -177,7 +177,7 @@ metadata in it. `make native-smoke` checks compilation, independent native
 CoreAnimation layer trees and module registration on macOS. CI Emacs binaries
 are headless, so real NS view attachment, pixels and mouse interaction still
 require a graphical Mac. Run `make ns-gui-smoke` with an NS Emacs executable
-and follow the prompts to inspect independent splits.
+and follow the prompts using F8 to inspect independent semantic splits.
 
 ## Configuration
 

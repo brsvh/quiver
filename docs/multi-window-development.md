@@ -143,3 +143,42 @@ Changing scope, focus or minibuffer state retires only ineligible
 controllers. `quiver-refresh` clears caches for the eligible window
 scope. Unit tests exercise the public policy and independent recovery;
 full native semantic integration and release validation follow.
+
+### End-to-end public-scope verification
+
+The existing real X11, PGTK and Windows simultaneous pixel fixtures now
+acquire both surfaces through public `quiver-mode` and visible scope,
+using a deterministic range provider, real idle timers, acknowledged
+native rendering and public mode disable. The strict original pixel
+comparisons remain. Native Windows termination and PGTK binding loss
+additionally exercise fallback and recovery in an unselected split,
+with the selected sibling continuously ready and the same accepted
+result, without extra semantic queries. X11 alpha worker loss still
+checks independent solid fallback, and X11 adds a same-document case
+with separate bindings, scope switches, cache reuse and split deletion.
+The graphical NS smoke uses the public scope and F8 for stage transitions
+so the minibuffer does not suspend its controllers. Its real desktop
+pixel/input validation remains a maintainer check. Full CI is required
+before the release metadata is prepared.
+
+### Input and focus reconciliation regression
+
+The first end-to-end run exposed missing semantic scroll notifications;
+the geometry could hide an arrow while the accepted binding stayed stale.
+Scroll hooks now queue the same coalesced semantic observer as other
+window changes. The next X11 run logged temporary focus-out notifications
+on every physical press, with focus returning after release. Both semantic
+controllers were being destroyed even though their points remained within
+accepted bindings. Emacs documents that asynchronous focus events can
+oscillate; on X11 the EWMH active-client WINDOW property now corroborates
+the reported focus state during such transitions. An isolated local
+Xvfb/Openbox input-grab experiment verified that the active client stays
+unchanged across grab notifications but changes on real application
+activation. If the property is unavailable or invalid, it cannot override
+reported focus loss. A single coalesced recheck runs only while the two
+signals disagree; it detects subsequent genuine focus loss and stops
+when the state settles or mode is disabled. CI retains the original
+physical click and ownership assertions and additionally switches to an
+external X client and back, requiring complete native cleanup and cached
+restoration without provider queries. Full Emacs GUI validation of this
+fix is pending CI.

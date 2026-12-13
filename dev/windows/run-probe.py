@@ -472,6 +472,29 @@ def lifecycle(editor, helper, geom, out, before):
                 process.wait(timeout=8)
 
 
+def terminate_owned_worker(surface, owner_pid, owner_hwnd):
+    """Terminate only the worker proven to own this fixture's overlay HWND."""
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+    kernel.OpenProcess.restype = W.HANDLE
+    kernel.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
+    kernel.TerminateProcess.restype = W.BOOL
+    kernel.CloseHandle.argtypes = [W.HANDLE]
+    kernel.CloseHandle.restype = W.BOOL
+    user.GetWindowThreadProcessId.argtypes = [HWND, C.POINTER(W.DWORD)]
+    user.GetWindowThreadProcessId.restype = W.DWORD
+    worker_pid = W.DWORD()
+    assert user.GetWindow(surface["hwnd"], 4) == owner_hwnd
+    assert user.GetWindowThreadProcessId(surface["hwnd"], C.byref(worker_pid))
+    assert worker_pid.value == surface["worker"] and worker_pid.value != owner_pid
+    handle = kernel.OpenProcess(0x0001, False, worker_pid.value)
+    assert handle, "Cannot open dedicated renderer worker"
+    try:
+        assert kernel.TerminateProcess(handle, 1)
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def installed_renderer(editor, helper, original, out):
     """Exercise the installed helper through the default semantic registry."""
     geom = fixture_command(editor, out, "geometry")
@@ -539,25 +562,7 @@ def installed_renderer(editor, helper, original, out):
     compare(root, before, screenshot(root / "restored.png", bounds), raw)
     print("Installed Win32 persistent worker acknowledged changed and restored style", flush=True)
 
-    # Terminate only the worker whose HWND belongs to this isolated fixture.
-    kernel = C.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
-    kernel.OpenProcess.restype = W.HANDLE
-    kernel.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
-    kernel.TerminateProcess.restype = W.BOOL
-    kernel.CloseHandle.argtypes = [W.HANDLE]
-    kernel.CloseHandle.restype = W.BOOL
-    user.GetWindowThreadProcessId.argtypes = [HWND, C.POINTER(W.DWORD)]
-    user.GetWindowThreadProcessId.restype = W.DWORD
-    worker_pid = W.DWORD()
-    assert user.GetWindowThreadProcessId(first["hwnd"], C.byref(worker_pid))
-    assert worker_pid.value == first["worker"] and worker_pid.value != geom["pid"]
-    handle = kernel.OpenProcess(0x0001, False, worker_pid.value)
-    assert handle, "Cannot open dedicated renderer worker"
-    try:
-        assert kernel.TerminateProcess(handle, 1)
-    finally:
-        kernel.CloseHandle(handle)
+    terminate_owned_worker(first, geom["pid"], hwnd)
 
     def fallback():
         value = state()
@@ -618,7 +623,8 @@ def simultaneous_windows(editor, helper, original, out):
 
     def both_drawn():
         values = state()
-        if all(v["active"] and v["status"] == "drawn" and v["worker"]
+        if all(v["active"] and v["controller"] and v["ready"] and v["overlays"] == 0
+               and v["status"] == "drawn" and v["worker"]
                and v["hwnd"] and user.IsWindowVisible(v["hwnd"]) for v in values):
             return values
 
@@ -638,6 +644,7 @@ def simultaneous_windows(editor, helper, original, out):
     first = wait_for(both_drawn, "Two installed split surfaces did not coexist", 20)
     assert len({v["worker"] for v in first}) == 2
     assert len({v["hwnd"] for v in first}) == 2
+    assert all(v["requests"] == 1 for v in first)
     for i, v in enumerate(first):
         assert user.GetWindow(v["hwnd"], 4) == hwnd
         assert user.GetDpiForWindow(v["hwnd"]) == monitor_dpi(hwnd)
@@ -684,10 +691,44 @@ def simultaneous_windows(editor, helper, original, out):
     verify(0, "restored")
     verify(1, "restored")
 
-    # Retire only the first instance; the second HWND, serial and pixels
-    # must remain exactly those of its original drawing.
+    # The first split is unselected after the physical clicks above.
+    # Its real worker failure must restore highlights and retry while
+    # the selected sibling remains continuously ready.
+    assert not restored[0]["selected"] and restored[1]["selected"]
+    terminate_owned_worker(restored[0], original["pid"], hwnd)
+
+    def first_fallback():
+        values = state()
+        unchanged_owner(1, first, values)
+        assert values[1]["ready"] and values[1]["requests"] == 1
+        if (values[0]["controller"] and not values[0]["ready"]
+                and values[0]["overlays"] == 2 and values[0]["error"]
+                and not user.IsWindow(restored[0]["hwnd"])):
+            return values
+
+    fallen = wait_for(first_fallback, "Unselected split did not enter highlight fallback")
+    assert fallen[0]["requests"] == 1
+    (root / "first-fallback.json").write_text(json.dumps(fallen), encoding="utf-8")
+
+    def first_recovered():
+        values = both_drawn()
+        if values and values[0]["worker"] != restored[0]["worker"]:
+            return values
+
+    recovered = wait_for(first_recovered, "Unselected split did not recover", 20)
+    assert recovered[0]["hwnd"] != restored[0]["hwnd"]
+    assert all(v["requests"] == 1 for v in recovered)
+    unchanged_owner(1, first, recovered)
+    assert recovered[1]["serial"] == first[1]["serial"]
+    verify(0, "recovered")
+    verify(1, "recovered")
+    print("Win32 visible semantic background split recovered without requerying", flush=True)
+
+    # Disable only the first document; the selected sibling's HWND,
+    # serial and pixels must remain those of its original drawing.
     fixture_command(editor, out, "multi-clear-first")
-    wait_for(lambda: not state()[0]["active"] and not user.IsWindow(first[0]["hwnd"]),
+    wait_for(lambda: not state()[0]["active"] and not state()[0]["controller"]
+             and not user.IsWindow(recovered[0]["hwnd"]),
              "First split did not clear")
     remaining = state()
     unchanged_owner(1, first, remaining)
@@ -696,7 +737,7 @@ def simultaneous_windows(editor, helper, original, out):
     after = screenshot(root / "cleared-0.png", bounds[0])
     assert sum(a != b for a,b in zip(before[0].getdata(), after.getdata())) <= 80
     verify(1, "remaining")
-    print("Win32 two installed split surfaces independently updated and cleared", flush=True)
+    print("Win32 two public semantic split surfaces independently updated and cleared", flush=True)
     fixture_command(editor, out, "multi-cleanup")
     wait_for(lambda: not user.IsWindow(first[1]["hwnd"]), "Second split survived cleanup")
     print("Win32 simultaneous split cleanup passed", flush=True)
