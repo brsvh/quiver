@@ -1,12 +1,33 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Native Windows arrows using a standalone Win32 layered-window helper,
   with GDI+ antialiasing, physical DPI mapping and click-through input.
 - Persistent numbered draw/hide protocol, acknowledged asynchronous
   updates, and semantic fallback/recovery on helper failure.
 - Explicit PowerShell/MSVC build path and source-only package recipes.
+  Windows does not require an Emacs dynamic module, module header,
+  Bash, Python runtime, or additional graphics libraries.
+- Real Windows GUI checks cover transparency, physical click-through,
+  frame tracking and occlusion, minimize/restore, resize invalidation,
+  frame destruction and owner-process cleanup.
+- Real 100%, 125%, and 150% desktop scaling checks, including live
+  150% to 125% to 150% reattachment on the same Emacs frame in the
+  direct native probe. The installed renderer is tested at all three
+  scales, including persistent worker updates and recovery after
+  deliberate worker termination without another semantic query.
+
+All seventeen CI jobs passed for the integrated renderer, including
+macOS, Linux X11, Wayland, semantic providers and source-only package
+installation. Native Windows GUI validation uses official GNU Emacs
+30.2 x64 on a Windows Server 2025 hosted desktop. Physical mixed-monitor
+moves, the complete lifecycle suite at high DPI, automatic recovery
+during live DPI changes through the installed controller, and native
+ARM64 remain outside the validated matrix. Other Windows and Emacs
+versions have not yet been exercised by the Windows GUI lab.
+Emacs 30.1 remains the minimum supported package version. Terminals,
+unsupported frames and unavailable native renderers use highlights.
 
 ## 0.3.1
 

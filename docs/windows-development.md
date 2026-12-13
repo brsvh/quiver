@@ -1,7 +1,7 @@
 # Native Windows renderer development
 
-The first step toward Windows support is a strict graphical feasibility
-probe, now shared with the installed renderer described below.
+Windows support began with a strict graphical feasibility probe.
+The installed renderer now shares that validated native implementation.
 Emacs 30.2 exposes its real frame HWND as the decimal string
 `(frame-parameter FRAME 'window-id)` (see the versioned
 [frame implementation](https://github.com/emacs-mirror/emacs/blob/emacs-30.2/src/frame.c)).
@@ -155,5 +155,20 @@ The CI lab invokes the same explicit build script. At each tested scale
 it exercises normal semantic activation, real desktop pixels against
 the direct probe, physical input, worker reuse across changed styles,
 deliberate worker termination, fallback highlights, recovery without
-another provider query, and mode cleanup. Installed-path integration
-requires fresh CI.
+another provider query, and mode cleanup.
+
+The integrated renderer passed [all 17 CI jobs](https://github.com/vidjuheffex/quiver/actions/runs/49077108970)
+before the 0.4.0 release preparation. On the native Emacs 30.2 Windows
+Server 2025 desktop, installed drawing and recovered drawing matched
+the direct pixel reference at every tested scale: 707 stroke pixels
+at 100%, 852 at 125%, and 982 at 150%, with zero blending errors or
+unrelated background changes. The tests changed stroke width without
+replacing the worker and terminated the real worker, verifying fallback
+highlights and native reattachment with the original single provider
+request.
+
+The live DPI transition test exercises direct native reattachment;
+automatic recovery across the same transition in the installed
+semantic controller is not yet independently tested. Physical
+mixed-monitor moves, other Windows/Emacs GUI versions and native
+ARM64 also remain unverified.

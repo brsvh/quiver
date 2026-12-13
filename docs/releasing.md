@@ -6,6 +6,7 @@
 - [ ] Ensure all CI jobs are green, including actual archive build/install and package-lint checks.
 - [ ] Review checkdoc and package-lint warnings; fix or explain relevant issues.
 - [ ] Smoke-test Eglot, Emacs Lisp, point/hover, window transitions and native rebuild in graphical macOS Emacs. The headless CI build is not a GUI test.
+- [ ] Verify all three native Windows GUI lanes, including the installed build and worker-loss recovery. Where available, smoke-test on a physical Windows desktop; CI uses Windows Server 2025 with native Emacs 30.2 x64.
 - [ ] Capture a real demo GIF or screenshot and add it to the README.
 - [ ] Confirm version in quiver.el and CHANGELOG.md.
 - [ ] Merge the release preparation PR.
@@ -31,7 +32,10 @@ make package-lint
 make melpa-smoke
 ```
 
-On macOS also run `make native-smoke` and the graphical demos. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). The MELPA smoke
+On macOS also run `make native-smoke` and the graphical demos. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). On Windows use
+`M-x quiver-build-native` or `build-windows.ps1` with the Visual C++
+x64 build tools and run the GUI checks described in the
+[Windows lab](windows-development.md). The MELPA smoke
 test adapts only the recipe's fetch location to an isolated local Git clone
 of the committed checkout, and adds a temporary version tag to that clone.
 It builds and installs both a snapshot and release archive in fresh Emacs

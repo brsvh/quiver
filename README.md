@@ -89,18 +89,25 @@ uses PowerShell and the x64 compiler, producing `quiver-win32-helper.exe`
 beside the Lisp package.
 
 On macOS and Linux, ensure the matching Emacs module header is available.
-On every supported platform, run `M-x quiver-build-native`. This starts an asynchronous compilation buffer
-using the executable of your current Emacs. Linux builds select X11 or PGTK
-from Emacs's compiled features, not the current shell's display variables.
-Wayland antialiasing and opacity are built in; no X11 helper or X11 alpha setting is required.
-It never installs tools or
-downloads dependencies. If the matching header cannot be found, set
+On every supported platform, run `M-x quiver-build-native`. This starts
+an asynchronous compilation buffer. On macOS and Linux the build uses the
+executable of your current Emacs to select the module architecture and ABI;
+Linux builds select X11 or PGTK from Emacs's compiled features, not the
+current shell's display variables. Wayland antialiasing and opacity are
+built in; no X11 helper or X11 alpha setting is required.
+
+The Windows helper is an independent executable with no Emacs ABI
+dependency. No platform's build installs tools or downloads dependencies.
+For macOS/Linux, if the matching module header cannot be found, set
 `quiver-native-header-directory` to its directory and try again.
 
 After a successful first build, `M-x quiver-refresh` retries the renderer.
 If an older native module was already loaded, restart Emacs. Package upgrades
-or straight rebuilds may remove the compiled module or helper; run the command again. On Windows clear any active arrows before rebuilding an executable that is in use.
-On unsupported window systems or without a built module, the Lisp package and highlighting still work.
+or straight rebuilds may remove the compiled module or helper; run the
+command again. On Windows clear any active arrows before rebuilding an
+executable that is in use; a new helper does not require restarting Emacs.
+On unsupported window systems or without a built renderer, the Lisp
+package and highlighting still work.
 No compiler is invoked automatically on installation, startup or Eglot activation.
 
 ### Smooth Linux X11 arrows (optional)
@@ -336,7 +343,8 @@ Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Way
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
 - Stale replies are discarded. Eglot cancellation is logical only; lsp-mode requests additionally use cancellation tokens.
 - lsp-mode currently requires version 10's position codecs and one ordinary workspace. It honors explicit UTF-8/16/32 and the protocol's UTF-16 default for Quiver queries, without changing the client's own settings or document synchronization. If a client sends incorrect incremental updates, Quiver cannot repair them.
-- Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. The optional alpha renderer uses an independent root-level sibling tracked by a separate process; a resize or invalidated native geometry can retire it for the current binding and fall back to binary. Very short transient restacking races and other compositors are not covered by the current CI. Windows uses an owned, click-through layered window with GDI+ antialiasing and a persistent helper for the active drawing session. Native Windows 30.2 is the initial GUI test target; mixed physical monitors and ARM64 remain unverified.
+- Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. The optional alpha renderer uses an independent root-level sibling tracked by a separate process; a resize or invalidated native geometry can retire it for the current binding and fall back to binary. Very short transient restacking races and other compositors are not covered by the current CI.
+- Windows uses an owned, click-through layered window with GDI+ antialiasing and a persistent helper for the active drawing session. GUI CI validates native Emacs 30.2 x64 on Windows Server 2025 at 100%, 125%, and 150% scaling, including installed-renderer input, worker reuse, and automatic recovery after worker termination. The direct probe also passes window lifecycle checks at 100% and live scale changes on one display. Actual mixed-monitor moves, installed-controller recovery during live DPI transitions, native ARM64, and other Windows/Emacs GUI configurations remain unverified. See the [Windows development lab](docs/windows-development.md).
 - Native Wayland uses GTK 3 and a uniquely identified EmacsFixed widget. Nested CI validates Weston on Emacs 30.1 and 31.1 at scales 1 and 2, Mutter and KWin on Emacs 30.1, KWin at 150%, and live Mutter 1x/2x frame moves. Non-Wayland PGTK displays, child frames and ambiguous widget hierarchies are rejected; semantic mode falls back to highlights when attachment or updates fail. Full desktop shells, hardware rendering, mixed fractional/integer monitors and ordinary non-fullscreen resize/move behavior remain outside the validated matrix.
 
 For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.
