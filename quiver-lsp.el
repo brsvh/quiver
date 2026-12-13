@@ -86,47 +86,116 @@ For links use the precise selection range, not the enclosing declaration."
           (range (or (quiver-lsp--get item :targetSelectionRange) (quiver-lsp--get item :range))))
       (when (and (stringp uri) range) (list uri range)))))
 
-(defun quiver-lsp--occurrences (response method uri convert)
-  "Convert occurrence RESPONSE for METHOD into local nonempty ranges.
-Retain locations in URI only, using the range conversion function CONVERT."
+(defun quiver-lsp--file-uri-p (uri)
+  "Whether URI can name an ordinary file, never a virtual document."
+  (and (stringp uri) (string-prefix-p "file://" uri)))
+
+(defun quiver-lsp--remote-converter (query uri-function synchronize convert)
+  "Capture compatible documents before dispatching QUERY.
+URI-FUNCTION, SYNCHRONIZE and CONVERT run in the target buffer, using
+its own client connection and position codec.  Only exact URIs generated
+by the client are indexed; never decode a server URI into a file path.
+Ambiguous URIs are excluded.  Return a converter for later responses."
+  (when (quiver-query-document-scope query)
+    (let ((documents (make-hash-table :test #'equal))
+          (ambiguous (make-hash-table :test #'equal)))
+      (dolist (buffer quiver--managed-buffers)
+        (when (and (buffer-live-p buffer)
+                   (not (eq buffer (quiver-query-buffer query))))
+          (with-current-buffer buffer
+            (condition-case nil
+                (when-let* ((snapshot (quiver-document-snapshot)))
+                  (when (quiver--document-compatible-p snapshot query)
+                    (save-excursion
+                      (save-restriction
+                        (widen)
+                        (funcall synchronize)))
+                    (let ((uri (funcall uri-function)))
+                      (when (and (quiver-lsp--file-uri-p uri)
+                                 (quiver--document-live-p snapshot))
+                        (if (or (gethash uri documents) (gethash uri ambiguous))
+                            (progn (remhash uri documents)
+                                   (puthash uri t ambiguous))
+                          (puthash uri snapshot documents))))))
+              (error nil)))))
+      (lambda (uri range allow-empty)
+        (when-let* ((document (gethash uri documents)))
+          (when (quiver--document-live-p document)
+            (with-current-buffer (quiver-document-buffer document)
+              (condition-case nil
+                  (when (equal uri (funcall uri-function))
+                    (when-let* ((positions (funcall convert range allow-empty)))
+                      (make-quiver-location :document document :range positions)))
+                (error nil)))))))))
+
+(defun quiver-lsp--convert-location (location uri convert remote-convert allow-empty)
+  "Convert LOCATION using the query URI or the captured remote converter."
+  (when location
+    (if (equal (car location) uri)
+        (funcall convert (cadr location) allow-empty)
+      (when (and remote-convert (quiver-lsp--file-uri-p (car location)))
+        (funcall remote-convert (car location) (cadr location) allow-empty)))))
+
+(defun quiver-lsp--occurrences (response method uri convert &optional remote-convert)
+  "Convert occurrence RESPONSE for METHOD into validated semantic ranges.
+Document highlights are local; workspace references may be qualified."
   (delete-dups
    (delq nil
          (mapcar (lambda (item)
                    (when (quiver-lsp--object-p item)
                      (if (eq method :textDocument/documentHighlight)
                          (funcall convert (quiver-lsp--get item :range) nil)
-                       (let ((location (quiver-lsp--location item)))
-                         (when (and location (equal (car location) uri))
-                           (funcall convert (cadr location) nil))))))
+                       (quiver-lsp--convert-location (quiver-lsp--location item)
+                                                    uri convert remote-convert nil))))
                  (quiver-lsp--items response)))))
 
-(defun quiver-lsp--definition (response uri occurrences convert)
-  "Find a unique local definition in RESPONSE for URI using CONVERT.
-A zero-width or broad definition can be refined by an entry in OCCURRENCES
-at the same start.  Never infer a binding from matching identifier spelling
-or guess among multiple targets."
+(defun quiver-lsp--definition (response uri occurrences convert &optional remote-convert)
+  "Find a unique definition, local or qualified, in RESPONSE.
+Refine zero-width or broad definitions only with occurrences in the
+same document at the same start.  Never guess among multiple targets,
+including unknown or unavailable external targets."
   (let* ((items (quiver-lsp--items response))
          (locations (delete-dups (mapcar #'quiver-lsp--location items)))
-         (location (and (= (length locations) 1) (car locations))))
-    (when (and location (equal (car location) uri))
-      (when-let* ((range (funcall convert (cadr location) t)))
-        (let ((same-start (cl-remove-if-not
-                           (lambda (item) (= (car item) (car range))) occurrences)))
-          (cond ((member range same-start) range)
-                ((= (length same-start) 1) (car same-start))
-                ((and (null same-start) (< (car range) (cdr range))
+         (location (and (= (length locations) 1) (car locations)))
+         (endpoint (quiver-lsp--convert-location location uri convert remote-convert t)))
+    (when endpoint
+      (let* ((key (quiver--endpoint-key endpoint (current-buffer)))
+             (buffer (car key))
+             (range (cdr key))
+             (same-start
+              (cl-remove-if-not
+               (lambda (item)
+                 (let ((other (quiver--endpoint-key item (current-buffer))))
+                   (and (eq (car key) (car other)) (= (cadr key) (cadr other)))))
+               occurrences)))
+        (cond ((member endpoint same-start) endpoint)
+              ((= (length same-start) 1) (car same-start))
+              ((and (null same-start) (< (car range) (cdr range))
+                    (with-current-buffer buffer
                       (= (line-number-at-pos (car range))
-                         (line-number-at-pos (cdr range)))) range)))))))
+                         (line-number-at-pos (cdr range)))))
+               endpoint))))))
 
-(defun quiver-lsp--normalize (responses uri occurrence-method convert)
-  "Translate asynchronous RESPONSES into a core semantic result for URI.
-Use OCCURRENCE-METHOD to identify the occurrence reply and CONVERT to decode
-its ranges and definition coordinates."
-  (let* ((occurrences (and occurrence-method
-                           (quiver-lsp--occurrences
-                            (cdr (assq occurrence-method responses)) occurrence-method uri convert)))
+(defun quiver-lsp--normalize (responses uri occurrence-method convert &optional remote-convert)
+  "Translate RESPONSES into a semantic result for URI.
+Merge highlights and workspace references when both were requested.
+REMOTE-CONVERT, when supplied, resolves only captured documents."
+  (let* ((methods (delete-dups
+                   (delq nil (list occurrence-method
+                                   (when (assq :textDocument/documentHighlight responses)
+                                     :textDocument/documentHighlight)
+                                   (when (assq :textDocument/references responses)
+                                     :textDocument/references)))))
+         (occurrences (delete-dups
+                       (apply #'append
+                              (mapcar (lambda (method)
+                                        (quiver-lsp--occurrences
+                                         (cdr (assq method responses)) method uri convert
+                                         remote-convert))
+                                      methods))))
          (definition (quiver-lsp--definition
-                      (cdr (assq :textDocument/definition responses)) uri occurrences convert)))
+                      (cdr (assq :textDocument/definition responses)) uri occurrences
+                      convert remote-convert)))
     (when (or definition occurrences)
       (make-quiver-result
        :definition definition :references (remove definition occurrences)
@@ -134,14 +203,14 @@ its ranges and definition coordinates."
                               (eq (cdr reply) :quiver-request-failed))
                             responses)))))
 
-(defun quiver-lsp--methods (definition highlights references fallback)
-  "Choose methods using DEFINITION, HIGHLIGHTS and REFERENCES capabilities.
-Use workspace references in place of document highlights only if FALLBACK
-is non-nil."
+(defun quiver-lsp--methods (definition highlights references fallback &optional workspace)
+  "Choose methods for supported DEFINITION, HIGHLIGHTS and REFERENCES.
+By default use references only as FALLBACK for missing highlights.
+WORKSPACE additionally requests references for cross-document coverage."
   (delq nil (list (when definition :textDocument/definition)
-                  (cond (highlights :textDocument/documentHighlight)
-                        ((and references fallback)
-                         :textDocument/references)))))
+                  (when highlights :textDocument/documentHighlight)
+                  (when (and references (or workspace (and (not highlights) fallback)))
+                    :textDocument/references))))
 
 (defun quiver-lsp--collect (methods dispatch deliver)
   "Collect asynchronous METHODS and call DELIVER exactly once.
@@ -185,12 +254,13 @@ Compare CONTEXT with the connection returned by CURRENT-CONTEXT."
                 (= (quiver-query-tick query) (buffer-chars-modified-tick)))))))
 
 (defun quiver-lsp--request (query context methods params convert dispatch
-                                  current-context status deliver)
+                                  current-context status deliver &optional remote-convert)
   "Request binding information for QUERY using CONTEXT and METHODS.
 DISPATCH receives each method, PARAMS and a completion callback.  It may
 return a cancellation function.  CONVERT decodes ranges in the query
 buffer.  CURRENT-CONTEXT identifies the connection, STATUS receives
-diagnostics, and DELIVER receives the normalized result."
+diagnostics, and DELIVER receives the normalized result.
+REMOTE-CONVERT resolves qualified ranges captured before dispatch."
   (if (not methods)
       (progn (funcall status '(no-supported-methods)) (funcall deliver nil) nil)
     (let ((uri (quiver-lsp--get (quiver-lsp--get params :textDocument) :uri))
@@ -211,7 +281,8 @@ diagnostics, and DELIVER receives the normalized result."
                        (condition-case err
                            (setq result (and (stringp uri)
                                              (quiver-lsp--normalize
-                                              responses uri occurrence-method convert)))
+                                              responses uri occurrence-method convert
+                                              remote-convert)))
                          (error (setq details (append details (list :error err)))))
                        (funcall status (append details (list :result result)))
                        (funcall deliver result)))

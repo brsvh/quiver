@@ -33,16 +33,16 @@
 (defcustom quiver-connection-scope 'window
   "Choose where automatic semantic arrows may connect.
 The default, `window', confines endpoints to the activation window.
-With `frame', resolve endpoints in visible ordinary windows displaying
-the same buffer in the activation window's frame.  This is independent of
+With `frame', resolve endpoints in visible ordinary windows in the
+activation window's frame, including compatible open source documents.  This is independent of
 `quiver-window-scope', which chooses which windows activate bindings.
 When several controllers describe the same definition in one document
 snapshot, prefer the selected window, then frame window order, for
 native drawing.  Other controllers retain their local highlights.
-Cross-file and cross-frame connections are not supported.
+Never open files or connect across top-level frames.
 Set globally.  Manual `quiver-draw' remains window-local."
   :type '(choice (const :tag "Within one window" window)
-                 (const :tag "Across same-document splits" frame))
+                 (const :tag "Across visible documents in a frame" frame))
   :group 'quiver)
 
 (defcustom quiver-idle-delay 0.2
@@ -105,12 +105,13 @@ Zero disables the cache.  Active annotations are not polled for expiry."
 (cl-defstruct quiver-query
   "Immutable snapshot passed to a semantic provider.
 Positions are Emacs buffer positions, not LSP coordinates."
-  buffer window position tick provider context-function context file bounds generation activation)
+  buffer window position tick provider context-function context file bounds generation activation
+  document-scope)
 
 (cl-defstruct quiver-result
-  "Semantic result for the query buffer, using half-open integer ranges.
-DEFINITION may be nil; REFERENCES can still be highlighted.  A provider must
-not invent a local definition for an external or ambiguous binding.
+  "Semantic result using half-open integer ranges or qualified locations.
+Cons ranges denote the query buffer; a `quiver-location' denotes a
+captured document.  DEFINITION may be nil.  Never guess ambiguous bindings.
 UNCACHEABLE requests transient display only (for example a partial response)."
   definition references uncacheable)
 
@@ -120,14 +121,18 @@ Call DELIVER once, with a `quiver-result' or nil (no binding).
 May deliver synchronously or asynchronously.  Return nil or a zero-argument
 cancellation function.  Delivery after cancellation is safe and ignored.
 The provider must not change the source buffer.  Results must refer to the
-snapshot's buffer and tick.  Any other file's locations must be omitted.
-A provider should deliver on the Emacs main thread.")
+snapshot's buffer and tick.  For another document use a qualified location
+with a `quiver-document-snapshot' captured before dispatch; the provider
+and live connection must match.  Deliver on the Emacs main thread.")
 
 (defvar-local quiver-provider-context-function nil
   "Optional zero-argument function returning a stable, eq-comparable token.
 Called in the query buffer; must be cheap and must not change point or send
 requests.  A changed token invalidates active and cached results.  Providers
 can use it to identify a connection or a semantic revision.")
+
+(defvar-local quiver--provider-document-aware nil
+  "Non-nil for providers whose request coverage depends on connection scope.")
 
 (defvar-local quiver-mode nil)
 (cl-defstruct quiver--controller
@@ -313,7 +318,9 @@ Default to the selected window; never select a window to inspect it."
                  :context (when quiver-provider-context-function
                             (funcall quiver-provider-context-function))
                  :file buffer-file-name :bounds (cons (point-min) (point-max))
-                 :generation quiver--workspace-generation))
+                 :generation quiver--workspace-generation
+                 :document-scope (and quiver--provider-document-aware
+                                      (eq quiver-connection-scope 'frame))))
             (error
              (message "Quiver provider context: %s" (error-message-string err))
              nil)))))))
@@ -328,23 +335,102 @@ Default to the selected window; never select a window to inspect it."
        (eq (quiver-query-context a) (quiver-query-context b))
        (equal (quiver-query-file a) (quiver-query-file b))
        (equal (quiver-query-bounds a) (quiver-query-bounds b))
-       (equal (quiver-query-generation a) (quiver-query-generation b))))
+       (equal (quiver-query-generation a) (quiver-query-generation b))
+       (eq (quiver-query-document-scope a) (quiver-query-document-scope b))))
 
 (defun quiver--same-context-p (a b)
   "Return non-nil if queries A and B share document and window identity."
   (and (quiver--same-document-p a b)
        (eq (quiver-query-window a) (quiver-query-window b))))
 
-(defun quiver--contains-p (range position)
-  "Return non-nil if half-open RANGE contains POSITION."
-  (and range (<= (car range) position) (< position (cdr range))))
+(defun quiver-document-snapshot (&optional buffer)
+  "Capture BUFFER's ordinary source document and live connection.
+Return nil for indirect, remote or unconnected buffers.  Capture before
+dispatch; never reconstruct a target's old revision after the response."
+  (let ((buffer (or buffer (current-buffer))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (condition-case nil
+            (when (and quiver-mode buffer-file-name
+                       (not (buffer-base-buffer))
+                       (not (file-remote-p buffer-file-name))
+                       (functionp quiver-provider-function)
+                       (functionp quiver-provider-context-function))
+              (when-let* ((context (funcall quiver-provider-context-function)))
+                (make-quiver-document
+                 :buffer buffer :tick (buffer-chars-modified-tick)
+                 :file buffer-file-name :bounds (cons (point-min) (point-max))
+                 :provider quiver-provider-function
+                 :context-function quiver-provider-context-function
+                 :context context)))
+          (error nil))))))
 
-(defun quiver--result-contains-p (result position)
-  "Return non-nil if RESULT includes POSITION in any endpoint."
-  (and result
-       (or (quiver--contains-p (quiver-result-definition result) position)
-           (cl-some (lambda (range) (quiver--contains-p range position))
-                    (quiver-result-references result)))))
+(defun quiver--document-compatible-p (document query)
+  "Whether DOCUMENT belongs to QUERY's exact provider and connection."
+  (and (quiver-document-p document)
+       (quiver-document-context document)
+       (eq (quiver-document-provider document) (quiver-query-provider query))
+       (eq (quiver-document-context-function document) (quiver-query-context-function query))
+       (eq (quiver-document-context document) (quiver-query-context query))))
+
+(defun quiver--document-live-p (document)
+  "Whether DOCUMENT's revision, identity and connection still match."
+  (when (and (quiver-document-p document)
+             (buffer-live-p (quiver-document-buffer document)))
+    (let ((now (quiver-document-snapshot (quiver-document-buffer document))))
+      (and now
+           (equal (quiver-document-tick now) (quiver-document-tick document))
+           (equal (quiver-document-file now) (quiver-document-file document))
+           (equal (quiver-document-bounds now) (quiver-document-bounds document))
+           (eq (quiver-document-provider now) (quiver-document-provider document))
+           (eq (quiver-document-context-function now) (quiver-document-context-function document))
+           (eq (quiver-document-context now) (quiver-document-context document))))))
+
+(defun quiver--endpoint-key (endpoint buffer)
+  "Return ENDPOINT's document identity and range relative to BUFFER."
+  (cond ((quiver-location-p endpoint)
+         (cons (quiver-document-buffer (quiver-location-document endpoint))
+               (quiver-location-range endpoint)))
+        (endpoint (cons buffer endpoint))))
+
+(defun quiver--local-range (endpoint buffer)
+  "Return ENDPOINT's range only if it belongs to BUFFER."
+  (let ((key (quiver--endpoint-key endpoint buffer)))
+    (when (eq (car key) buffer) (cdr key))))
+
+(defun quiver--contains-p (range position)
+  "Return non-nil if half-open integer RANGE contains POSITION."
+  (and (consp range) (<= (car range) position) (< position (cdr range))))
+
+(defun quiver--result-contains-p (result position &optional buffer)
+  "Return non-nil if RESULT includes POSITION in BUFFER, default current.
+Remote integer offsets cannot accidentally match the local cursor."
+  (let ((buffer (or buffer (current-buffer))))
+    (and result
+         (or (quiver--contains-p
+              (quiver--local-range (quiver-result-definition result) buffer) position)
+             (cl-some (lambda (endpoint)
+                        (quiver--contains-p (quiver--local-range endpoint buffer) position))
+                      (quiver-result-references result))))))
+
+(defun quiver--result-documents (result)
+  "Return RESULT's unique qualified document dependencies."
+  (when result
+    (delete-dups
+     (mapcar #'quiver-location-document
+             (cl-remove-if-not
+              #'quiver-location-p
+              (cons (quiver-result-definition result)
+                    (quiver-result-references result)))))))
+
+(defun quiver--result-live-p (result)
+  "Whether RESULT's qualified document dependencies are still valid."
+  (cl-every #'quiver--document-live-p (quiver--result-documents result)))
+
+(defun quiver--result-depends-on-p (result buffer)
+  "Whether RESULT references BUFFER as a qualified document."
+  (cl-some (lambda (document) (eq buffer (quiver-document-buffer document)))
+           (quiver--result-documents result)))
 
 (defun quiver--cache-clear ()
   "Discard reusable semantic results in the current buffer."
@@ -365,7 +451,8 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
             (cl-remove-if-not
              (lambda (entry)
                (let ((age (- now (quiver--cache-entry-created-at entry))))
-                 (and (>= age 0) (< age quiver-cache-ttl))))
+                 (and (>= age 0) (< age quiver-cache-ttl)
+                      (quiver--result-live-p (quiver--cache-entry-result entry)))))
              quiver--cache)))
       (setq quiver--cache
             (cl-subseq valid 0 (min (length valid) quiver-cache-size))))))
@@ -405,25 +492,44 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
             (cl-subseq quiver--cache 0
                        (min (length quiver--cache) quiver-cache-size))))))
 
+(defun quiver--normalize-endpoint (endpoint query)
+  "Validate ENDPOINT against its own document and QUERY's connection."
+  (let* ((qualified (quiver-location-p endpoint))
+         (document (and qualified (quiver-location-document endpoint)))
+         (buffer (if qualified
+                     (and (quiver-document-p document) (quiver-document-buffer document))
+                   (quiver-query-buffer query)))
+         (range (if qualified (quiver-location-range endpoint) endpoint)))
+    (when (and (buffer-live-p buffer)
+               (or (not qualified)
+                   (and (quiver--document-compatible-p document query)
+                        (quiver--document-live-p document)))
+               (consp range) (integerp (car range)) (integerp (cdr range)))
+      (with-current-buffer buffer
+        (when (and (<= (point-min) (car range))
+                   (< (car range) (cdr range))
+                   (<= (cdr range) (point-max)))
+          (let ((copy (cons (car range) (cdr range))))
+            (if (eq buffer (quiver-query-buffer query))
+                copy
+              (make-quiver-location :document document :range copy))))))))
+
 (defun quiver--valid-result (result query)
-  "Validate and normalize RESULT for QUERY without inferring any bindings."
+  "Validate RESULT's local and qualified ranges without inferring bindings."
   (when (quiver-result-p result)
-    (with-current-buffer (quiver-query-buffer query)
-      (cl-labels ((valid (range)
-                    (and (consp range) (integerp (car range)) (integerp (cdr range))
-                         (<= (point-min) (car range)) (< (car range) (cdr range))
-                         (<= (cdr range) (point-max)))))
-        (let* ((raw (quiver-result-definition result))
-               (definition (and (valid raw) (cons (car raw) (cdr raw))))
-               (references (cl-loop for range in (quiver-result-references result)
-                                    when (and (valid range) (not (equal range definition)))
-                                    collect (cons (car range) (cdr range))))
-               (normalized (make-quiver-result
-                            :definition definition :references (delete-dups references)
-                            :uncacheable (quiver-result-uncacheable result))))
-          ;; Reject unrelated provider results rather than drawing arbitrary arrows.
-          (when (quiver--result-contains-p normalized (quiver-query-position query))
-            normalized))))))
+    (let* ((buffer (quiver-query-buffer query))
+           (definition (quiver--normalize-endpoint (quiver-result-definition result) query))
+           (references (delete-dups
+                        (delq nil
+                              (mapcar (lambda (range) (quiver--normalize-endpoint range query))
+                                      (quiver-result-references result)))))
+           (normalized (make-quiver-result
+                        :definition definition :references (remove definition references)
+                        :uncacheable (or (quiver-result-uncacheable result)
+                                         (not (quiver--result-live-p result))))))
+      ;; Reject unrelated provider results rather than drawing arbitrary arrows.
+      (when (quiver--result-contains-p normalized (quiver-query-position query) buffer)
+        normalized))))
 
 (defun quiver--release-controller (state)
   "Release STATE's resources after its ownership has been invalidated."
@@ -467,15 +573,17 @@ retired controllers may regain ownership or clear a replacement."
               (= (quiver-query-position query) (quiver-query-position now))))))
 
 (defun quiver--add-highlight (state range face)
-  "Add an overlay for RANGE with FACE, owned by controller STATE."
-  (when range
-    (let* ((query (quiver--controller-query state))
-           (overlay (make-overlay (car range) (cdr range) (quiver-query-buffer query))))
-      (overlay-put overlay 'window (quiver-query-window query))
-      (overlay-put overlay 'face face)
-      (overlay-put overlay 'quiver t)
-      (overlay-put overlay 'evaporate t)
-      (push overlay (quiver--controller-overlays state)))))
+  "Add a local overlay for RANGE with FACE, owned by controller STATE."
+  (let* ((query (quiver--controller-query state))
+         (buffer (quiver-query-buffer query))
+         (range (quiver--local-range range buffer)))
+    (when range
+      (let ((overlay (make-overlay (car range) (cdr range) buffer)))
+        (overlay-put overlay 'window (quiver-query-window query))
+        (overlay-put overlay 'face face)
+        (overlay-put overlay 'quiver t)
+        (overlay-put overlay 'evaporate t)
+        (push overlay (quiver--controller-overlays state))))))
 
 (defun quiver--sync-highlights (state)
   "Show STATE's result when native rendering is pending or unavailable.
@@ -502,8 +610,10 @@ Movement between occurrences of that binding does not invalidate recovery."
        (let* ((query (quiver--controller-query state))
               (now (quiver--snapshot (quiver-query-window query))))
          (and (quiver--same-context-p query now)
+              (quiver--result-live-p (quiver--controller-result state))
               (quiver--result-contains-p (quiver--controller-result state)
-                                         (quiver-query-position now))))))
+                                         (quiver-query-position now)
+                                         (quiver-query-buffer query))))))
 
 (defun quiver--native-retryable-p (state)
   "Whether STATE has a graphical backend worth retrying.
@@ -521,21 +631,26 @@ do not start a recovery timer."
                        (quiver--renderer-for-system (window-system frame)))))))))
 
 (defun quiver--spanning-p ()
-  "Whether automatic native drawings may span same-document windows."
+  "Whether automatic native drawings may span visible compatible documents."
   (eq quiver-connection-scope 'frame))
 
 (defun quiver--same-binding-p (a b)
-  "Whether A and B report the same definition in one document snapshot.
-A missing or ambiguous definition cannot identify a drawing owner."
+  "Whether A and B describe the same definition and compatible connection."
   (let ((ar (quiver--controller-result a))
-        (br (quiver--controller-result b)))
-    (and ar br
-         (quiver-result-definition ar)
-         (quiver-result-references ar)
-         (quiver-result-references br)
-         (equal (quiver-result-definition ar) (quiver-result-definition br))
-         (quiver--same-document-p (quiver--controller-query a)
-                                  (quiver--controller-query b)))))
+        (br (quiver--controller-result b))
+        (aq (quiver--controller-query a))
+        (bq (quiver--controller-query b)))
+    (and ar br (quiver-result-definition ar) (quiver-result-definition br)
+         (quiver-result-references ar) (quiver-result-references br)
+         (quiver--result-live-p ar) (quiver--result-live-p br)
+         (equal (quiver--endpoint-key (quiver-result-definition ar) (quiver-query-buffer aq))
+                (quiver--endpoint-key (quiver-result-definition br) (quiver-query-buffer bq)))
+         (or (quiver--same-document-p aq bq)
+             (and (quiver-query-context aq)
+                  (eq (quiver-query-context aq) (quiver-query-context bq))
+                  (eq (quiver-query-provider aq) (quiver-query-provider bq))
+                  (eq (quiver-query-context-function aq) (quiver-query-context-function bq))
+                  (equal (quiver-query-generation aq) (quiver-query-generation bq)))))))
 
 (defun quiver--native-primary-p (state)
   "Whether STATE is the preferred native owner of its spanning binding.
@@ -622,9 +737,14 @@ A successfully hidden spanning drawing retains its binding and fallback."
   "Attach STATE's accepted binding, retaining highlights until update succeeds."
   (let* ((query (quiver--controller-query state))
          (result (quiver--controller-result state))
-         (definition (quiver-result-definition result))
-         (references (quiver-result-references result)))
-    (with-current-buffer (quiver-query-buffer query)
+         (buffer (quiver-query-buffer query))
+         (definition (if (quiver--spanning-p) (quiver-result-definition result)
+                       (quiver--local-range (quiver-result-definition result) buffer)))
+         (references (if (quiver--spanning-p) (quiver-result-references result)
+                       (delq nil (mapcar (lambda (endpoint)
+                                          (quiver--local-range endpoint buffer))
+                                        (quiver-result-references result))))))
+    (with-current-buffer buffer
       (when (and (quiver--controller-owned-p state)
                  (not (quiver--controller-renderer state))
                  (quiver--native-slot-available-p state)
@@ -640,7 +760,12 @@ A successfully hidden spanning drawing retains its binding and fallback."
                         (quiver--session-status-function session)
                         (lambda (owner failure)
                           (quiver--native-status state owner failure))
-                        (quiver--controller-renderer state) session)
+                        (quiver--controller-renderer state) session
+                        (quiver--session-validity-function session)
+                        (when (quiver--result-documents result)
+                          (lambda ()
+                            (or (quiver--binding-current-p state)
+                                (progn (quiver--schedule-observe) nil)))))
                 (quiver--clear-session session)))
           (error
            (setf (quiver--controller-render-error state) err)
@@ -763,9 +888,11 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
   "Whether STATE's accepted binding or pending query can serve QUERY."
   (let ((old (quiver--controller-query state)))
     (and (quiver--same-context-p query old)
+         (quiver--result-live-p (quiver--controller-result state))
          (or (= (quiver-query-position query) (quiver-query-position old))
              (quiver--result-contains-p (quiver--controller-result state)
-                                        (quiver-query-position query))))))
+                                        (quiver-query-position query)
+                                        (quiver-query-buffer query))))))
 
 (defun quiver--start-controller (query)
   "Register and debounce QUERY without replacing another window's state."
@@ -876,15 +1003,26 @@ transitions, including focus return after the last controller retired."
     (cl-incf quiver--workspace-generation)
     (quiver--schedule-observe)))
 
+(defun quiver--dispose-document (buffer)
+  "Retire controllers querying BUFFER or depending on its qualified ranges."
+  (quiver--dispose-matching
+   (lambda (state)
+     (or (eq buffer (quiver-query-buffer (quiver--controller-query state)))
+         (quiver--result-depends-on-p (quiver--controller-result state) buffer)))))
+
+(defun quiver--document-identity-changed ()
+  "Invalidate a renamed document and its qualified dependents."
+  (quiver--cache-clear)
+  (cl-incf quiver--workspace-generation)
+  (quiver--dispose-document (current-buffer))
+  (quiver--schedule-observe))
+
 (defun quiver--edited (&rest _)
   "Invalidate semantic cache and schedule observation after a buffer edit."
   (quiver--cache-clear)
   (when buffer-file-name
     (cl-incf quiver--workspace-generation))
-  (let ((buffer (current-buffer)))
-    (quiver--dispose-matching
-     (lambda (state)
-       (eq buffer (quiver-query-buffer (quiver--controller-query state))))))
+  (quiver--dispose-document (current-buffer))
   (quiver--schedule-observe))
 
 (defun quiver--unregister ()
@@ -893,11 +1031,9 @@ transitions, including focus return after the last controller retired."
   (remove-hook 'after-change-functions #'quiver--edited t)
   (remove-hook 'kill-buffer-hook #'quiver--unregister t)
   (remove-hook 'change-major-mode-hook #'quiver--unregister t)
+  (remove-hook 'after-set-visited-file-name-hook #'quiver--document-identity-changed t)
   (setq quiver--managed-buffers (delq (current-buffer) quiver--managed-buffers))
-  (let ((buffer (current-buffer)))
-    (quiver--dispose-matching
-     (lambda (state)
-       (eq buffer (quiver-query-buffer (quiver--controller-query state))))))
+  (quiver--dispose-document (current-buffer))
   (if quiver--managed-buffers
       (quiver--schedule-observe)
     (remove-hook 'post-command-hook #'quiver--post-command)
@@ -926,6 +1062,7 @@ transitions, including focus return after the last controller retired."
         (add-hook 'after-change-functions #'quiver--edited nil t)
         (add-hook 'kill-buffer-hook #'quiver--unregister nil t)
         (add-hook 'change-major-mode-hook #'quiver--unregister nil t)
+        (add-hook 'after-set-visited-file-name-hook #'quiver--document-identity-changed nil t)
         (add-hook 'post-command-hook #'quiver--post-command)
         (add-hook 'after-save-hook #'quiver--file-saved)
         (add-hook 'window-state-change-functions #'quiver--schedule-observe)
@@ -961,7 +1098,10 @@ transitions, including focus return after the last controller retired."
                :cache-hits quiver--cache-hits :cache-misses quiver--cache-misses
                :requests quiver--requests :last-request-ms quiver--last-request-ms
                :native-updates quiver--native-updates
-               :native-skips quiver--native-skips)))
+               :native-skips quiver--native-skips
+               :routing-evaluations quiver--routing-evaluations
+               :routing-cache-hits quiver--routing-cache-hits
+               :routing-glyph-probes quiver--routing-glyph-probes)))
     (message "Quiver performance: %S" stats)
     stats))
 

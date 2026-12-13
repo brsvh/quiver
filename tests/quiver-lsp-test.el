@@ -177,4 +177,152 @@
              (should-not result))
          (funcall cancel))))))
 
+
+(defvar-local quiver-test-lsp-document-context nil)
+(defun quiver-test-lsp-document-uri ()
+  (concat "file://" buffer-file-name))
+
+(defun quiver-test-lsp-document-setup (file provider context-function token)
+  (setq-local buffer-file-name file
+              quiver-mode t
+              quiver-provider-function provider
+              quiver-provider-context-function context-function
+              quiver-test-lsp-document-context token)
+  (set-buffer-modified-p nil))
+
+(defun quiver-test-lsp-document-query (position)
+  (make-quiver-query
+   :buffer (current-buffer) :position position
+   :tick (buffer-chars-modified-tick) :file buffer-file-name
+   :provider quiver-provider-function
+   :context-function quiver-provider-context-function
+   :context (funcall quiver-provider-context-function)
+   :bounds (cons (point-min) (point-max)) :document-scope t))
+
+(defun quiver-test-lsp-await-result (predicate)
+  (let ((deadline (+ (float-time) 2)))
+    (while (and (not (funcall predicate)) (< (float-time) deadline))
+      (accept-process-output nil .01))
+    (should (funcall predicate))))
+
+(ert-deftest quiver-eglot-cross-file-transport-preserves-uri-and-target-codec ()
+  (dolist (codec '((eglot-utf-8-linepos eglot-move-to-utf-8-linepos 4)
+                   (eglot-utf-16-linepos eglot-move-to-utf-16-linepos 2)
+                   (eglot-utf-32-linepos eglot-move-to-utf-32-linepos 1)))
+    (with-temp-buffer
+      (let* ((source (current-buffer))
+             (remote (generate-new-buffer " *Quiver Eglot definition*"))
+             (decoy (generate-new-buffer " *Quiver other server*"))
+             (quiver--managed-buffers (list source remote decoy))
+             (quiver-connection-scope 'frame)
+             (callbacks nil) (syncs nil)
+             (result :pending) (cancel nil))
+        (unwind-protect
+            (cl-letf (((symbol-function 'eglot-managed-p) (lambda () t))
+                      ((symbol-function 'eglot-current-server)
+                       (lambda () quiver-test-lsp-document-context))
+                      ((symbol-function 'eglot-server-capable) (lambda (&rest _) t))
+                      ((symbol-function 'eglot--TextDocumentIdentifier)
+                       (lambda () (list :uri (quiver-test-lsp-document-uri))))
+                      ((symbol-function 'eglot--TextDocumentPositionParams)
+                       (lambda () (list :textDocument (eglot--TextDocumentIdentifier)
+                                        :position '(:line 0 :character 1))))
+                      ((symbol-function 'eglot--signal-textDocument/didChange)
+                       (lambda () (push (current-buffer) syncs)))
+                      ((symbol-function 'quiver-eglot--send)
+                       (lambda (_server method _params complete)
+                         (push (cons method complete) callbacks) nil)))
+              (dolist (spec (list (list source "/tmp/use.qv" "foo" 'server)
+                                  (list remote "/tmp/def.qv" "😀foo" 'server)
+                                  (list decoy "/tmp/decoy.qv" "foo" 'other)))
+                (with-current-buffer (nth 0 spec)
+                  (insert (nth 2 spec))
+                  (quiver-test-lsp-document-setup
+                   (nth 1 spec) #'quiver-eglot-provider #'quiver-eglot--context (nth 3 spec))
+                  (setq-local eglot-current-linepos-function (car codec)
+                              eglot-move-to-linepos-function (cadr codec))))
+              (setq cancel
+                    (quiver-eglot-provider (quiver-test-lsp-document-query 2)
+                                           (lambda (value) (setq result value))))
+              (should (= 3 (length callbacks)))
+              (should (memq source syncs))
+              (should (memq remote syncs))
+              (should-not (memq decoy syncs))
+              (let* ((start (nth 2 codec))
+                     (range (quiver-test--lsp-range start (+ start 3)))
+                     (definition (list :targetUri "file:///tmp/def.qv"
+                                       :targetRange (quiver-test--lsp-range 0 (+ start 3))
+                                       :targetSelectionRange range))
+                     (reference (list :uri "file:///tmp/def.qv" :range range)))
+                (funcall (cdr (assq :textDocument/references callbacks))
+                         (vector (quiver-test--location 0 3 "file:///tmp/use.qv")
+                                 reference reference
+                                 (quiver-test--location 0 3 "file:///tmp/decoy.qv")
+                                 (quiver-test--location 0 3 "untitled:fake")))
+                (funcall (cdr (assq :textDocument/definition callbacks)) definition)
+                (funcall (cdr (assq :textDocument/documentHighlight callbacks))
+                         (vector (quiver-test--highlight 0 3)))
+                (quiver-test-lsp-await-result (lambda () (not (eq result :pending))))
+                (let ((endpoint (quiver-result-definition result)))
+                  (should (quiver-location-p endpoint))
+                  (should (eq remote (quiver-document-buffer
+                                      (quiver-location-document endpoint))))
+                  (should (equal '(2 . 5) (quiver-location-range endpoint)))
+                  (should (equal '((1 . 4)) (quiver-result-references result))))))
+          (when cancel (funcall cancel))
+          (dolist (buffer (list source remote decoy))
+            (with-current-buffer buffer
+              (setq-local quiver-mode nil)
+              (set-buffer-modified-p nil)))
+          (kill-buffer remote)
+          (kill-buffer decoy))))))
+
+(ert-deftest quiver-lsp-cross-document-catalog-rejects-stale-and-ambiguous-targets ()
+  (with-temp-buffer
+    (let* ((source (current-buffer))
+           (remote (generate-new-buffer " *Quiver target snapshot*"))
+           (duplicate (generate-new-buffer " *Quiver ambiguous target*"))
+           (quiver--managed-buffers (list source remote))
+           (context-function (lambda () 'server)))
+      (unwind-protect
+          (progn
+            (dolist (spec (list (cons source "/tmp/use.qv")
+                                (cons remote "/tmp/def.qv")
+                                (cons duplicate "/tmp/def.qv")))
+              (with-current-buffer (car spec)
+                (insert "foo")
+                (quiver-test-lsp-document-setup
+                 (cdr spec) #'ignore context-function 'server)
+                (setq-local eglot-current-linepos-function #'eglot-utf-16-linepos
+                            eglot-move-to-linepos-function #'eglot-move-to-utf-16-linepos)))
+            (let* ((query (quiver-test-lsp-document-query 2))
+                   (convert (quiver-lsp--remote-converter
+                             query #'quiver-test-lsp-document-uri #'ignore #'quiver-eglot--range))
+                   (range (quiver-test--lsp-range 0 3))
+                   (local (quiver-test--location 0 3 "file:///tmp/use.qv"))
+                   (external (quiver-test--location 0 3 "file:///tmp/def.qv")))
+              (should (quiver-location-p (funcall convert "file:///tmp/def.qv" range nil)))
+              (should-not (quiver-lsp--definition
+                           (vector local external) "file:///tmp/use.qv" nil
+                           #'quiver-eglot--range convert))
+              (with-current-buffer remote (goto-char (point-min)) (insert "edit "))
+              (should-not (funcall convert "file:///tmp/def.qv" range nil))
+              (let ((quiver--managed-buffers (list source remote duplicate)))
+                (should-not (funcall (quiver-lsp--remote-converter
+                                      query #'quiver-test-lsp-document-uri #'ignore #'quiver-eglot--range)
+                                     "file:///tmp/def.qv" range nil)))))
+        (dolist (buffer (list source remote duplicate))
+          (with-current-buffer buffer
+            (setq-local quiver-mode nil)
+            (set-buffer-modified-p nil)))
+        (kill-buffer remote)
+        (kill-buffer duplicate)))))
+
+(ert-deftest quiver-lsp-methods-request-workspace-references-only-when-opted-in ()
+  (should (equal '(:textDocument/definition :textDocument/documentHighlight)
+                 (quiver-lsp--methods t t t t)))
+  (should (equal '(:textDocument/definition :textDocument/documentHighlight
+                   :textDocument/references)
+                 (quiver-lsp--methods t t t nil t))))
+
 (provide 'quiver-lsp-test)

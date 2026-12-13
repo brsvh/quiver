@@ -223,6 +223,8 @@
          (unless (and (display-graphic-p) (eq window-system 'x))
            (error "Expected graphical X11 Emacs"))
          (setq quiver-span-frame (selected-frame)
+               quiver-routing (if (equal (getenv "QUIVER_PROBE_ROUTING") "obstacle-aware")
+                                  'obstacle-aware 'adaptive)
                quiver-x11-rendering
                (if (equal (getenv "QUIVER_MULTI_RENDERER") "alpha") 'alpha 'binary))
          (modify-frame-parameters
@@ -387,6 +389,14 @@
            (quiver-span-shot "sibling/after")
            (quiver-span-log "%s" (quiver-span-run "python3" "tests/quiver-x11-span-pixels.py"
                                                  quiver-span-output))
+           (when (eq quiver-routing 'obstacle-aware)
+             (unless (and (> quiver--routing-evaluations 0)
+                          (> quiver--routing-glyph-probes 0)
+                          (> quiver--routing-cache-hits 0))
+               (error "Expected actual sampled glyph routing and cache reuse"))
+             (quiver-span-log "Obstacle-aware real glyph probes=%d candidate scores=%d route-cache hits=%d"
+                              quiver--routing-glyph-probes quiver--routing-evaluations
+                              quiver--routing-cache-hits))
            (if quiver-span-directions (quiver-span-next 'setup)
              (kill-emacs 0))))
         (_ (error "Unexpected spanning smoke stage: %S" stage)))

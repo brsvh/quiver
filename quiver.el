@@ -77,10 +77,13 @@ A change takes effect on the next arrow session (or `quiver-refresh')."
   :type 'integer)
 
 (defcustom quiver-routing 'adaptive
-  "How to arrange arrows when several references share a definition.
+  "How to arrange arrows from a definition to its references.
 `adaptive' uses compact curves, side-specific lanes and fanned source
-anchors.  `classic' retains the original independent-curve heuristic."
-  :type '(choice (const adaptive) (const classic))
+anchors.  `obstacle-aware' additionally scores bounded alternative curves
+against displayed glyphs, window edges and other arrows.  It is best
+effort, not a general path finder.  `classic' retains the original
+independent-curve heuristic."
+  :type '(choice (const adaptive) (const obstacle-aware) (const classic))
   :group 'quiver)
 
 (defcustom quiver-arrow-gap 3.0
@@ -100,12 +103,21 @@ Lanes compress when the window has insufficient room."
 ;; Range markers are owned by the session.  START advances on an insertion
 ;; exactly at its position, END does not.  Insertions outside a range therefore
 ;; do not accidentally become part of that range.
+(cl-defstruct quiver-document
+  "Source document revision and connection captured before a semantic request."
+  buffer tick file bounds provider context-function context)
+
+(cl-defstruct quiver-location
+  "A half-open integer RANGE in a captured DOCUMENT."
+  document range)
+
 (cl-defstruct (quiver--range (:constructor quiver--range-create))
   start end)
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
   window buffer source targets renderer automatic calibration last-geometry last-error
-  geometry-key geometry-timer status-function timer refreshing independent spanning)
+  geometry-key geometry-timer status-function timer refreshing independent spanning
+  validity-function route-cache)
 
 (cl-defstruct (quiver--placement (:constructor quiver--placement-create))
   "A visible semantic range's window, frame-relative edges and local rectangle."
@@ -116,6 +128,12 @@ Lanes compress when the window has insufficient room."
 Singleton renderer descriptors cannot coexist with other sessions.")
 (defvar quiver--native-updates 0)
 (defvar quiver--native-skips 0)
+(defvar quiver--routing-evaluations 0
+  "Number of obstacle-aware candidate scores evaluated in this process.")
+(defvar quiver--routing-cache-hits 0
+  "Number of reused obstacle-aware route sets in this process.")
+(defvar quiver--routing-glyph-probes 0
+  "Number of visible glyph sampling probes in this process.")
 
 (defun quiver--float-vector (&rest values)
   "Convert VALUES to a vector of floating-point numbers."
@@ -136,6 +154,28 @@ Singleton renderer descriptors cannot coexist with other sessions.")
         (error "Range is empty or outside the accessible buffer: %S" range))
       (quiver--range-create :start (copy-marker start t)
                                     :end (copy-marker end nil)))))
+
+(defun quiver--make-endpoint-range (endpoint buffer spanning)
+  "Copy ENDPOINT to markers, permitting qualified endpoints only if SPANNING."
+  (if (quiver-location-p endpoint)
+      (progn
+        (unless spanning (error "Document-qualified endpoint requires spanning"))
+        (quiver--make-range (quiver-location-range endpoint)
+                           (quiver-document-buffer (quiver-location-document endpoint))))
+    (quiver--make-range endpoint buffer)))
+
+(defun quiver--range-buffer (range)
+  "Return the live marker buffer of RANGE, if any."
+  (when (quiver--range-p range)
+    (marker-buffer (quiver--range-start range))))
+
+(defun quiver--session-buffers (session)
+  "Return the owner and all endpoint buffers of SESSION."
+  (delete-dups
+   (delq nil (cons (quiver--session-buffer session)
+                   (mapcar #'quiver--range-buffer
+                           (cons (quiver--session-source session)
+                                 (quiver--session-targets session)))))))
 
 (defun quiver--free-range (range)
   "Release both markers owned by RANGE, if non-nil."
@@ -359,31 +399,339 @@ to the same boundary."
              collect (quiver--adaptive-curve
                       source target side (+ base (* lane step)) fraction gap))))
 
-(defun quiver--route-curves (source targets width height limit)
-  "Arrange up to LIMIT visible connections from SOURCE to TARGETS.
-WIDTH and HEIGHT specify the clip.  Adaptive routing is deterministic,
-prioritizes nearby references and avoids overlapping endpoint rectangles.
-It does not inspect unrelated glyphs for global obstacle avoidance."
+(defun quiver--adaptive-routes (source targets width height limit)
+  "Return ordered (TARGET . CURVE) pairs using the original adaptive policy."
+  (let ((gap (max 0.5 quiver-arrow-gap))
+        (inset (+ 0.5 (/ (quiver--clamp quiver-line-width 0.1 20.0) 2.0)))
+        (count 0) groups)
+    (dolist (target (quiver--ordered-targets source targets))
+      (when (< count limit)
+        (when-let* ((side (quiver--route-side source target width height gap inset)))
+          (push target (alist-get side groups))
+          (cl-incf count))))
+    (cl-loop for side in '(top bottom left right)
+             for group = (nreverse (alist-get side groups))
+             when group append
+             (cl-mapcar #'cons group
+                        (quiver--route-group source group side
+                                             width height gap inset)))))
+
+;; Bound expensive work independently of the public arrow limit.  Further
+;; references retain their adaptive lanes, and participate as obstacles for
+;; the optimized routes.  The grid has at most 32 cells along either axis.
+(defconst quiver--routing-optimized-limit 16)
+(defconst quiver--routing-samples 16)
+(defconst quiver--routing-glyph-budget 512)
+(defconst quiver--routing-window-budget 16)
+(defconst quiver--routing-obstacle-budget 768)
+(defconst quiver--routing-candidates-per-arrow 21)
+
+(cl-defstruct (quiver--route-index (:constructor quiver--route-index-create))
+  "Bounded spatial index for rectangles or sampled path segments."
+  cell buckets)
+
+(defun quiver--route-index (width height)
+  "Make a spatial index for a clip of WIDTH by HEIGHT."
+  (quiver--route-index-create
+   :cell (max 48.0 (/ (float (max width height)) 31.0))
+   :buckets (make-hash-table :test #'equal)))
+
+(defun quiver--route-index-keys (index rect)
+  "Return the grid cells of INDEX intersected by RECT."
+  (let* ((cell (quiver--route-index-cell index))
+         (left (max 0 (min 31 (floor (nth 0 rect) cell))))
+         (top (max 0 (min 31 (floor (nth 1 rect) cell))))
+         (right (max 0 (min 31 (floor (nth 2 rect) cell))))
+         (bottom (max 0 (min 31 (floor (nth 3 rect) cell)))))
+    (cl-loop for y from top to bottom append
+             (cl-loop for x from left to right collect (cons x y)))))
+
+(defun quiver--route-index-add (index rect value)
+  "Index VALUE in every cell of RECT in INDEX."
+  (let ((buckets (quiver--route-index-buckets index)))
+    (dolist (key (quiver--route-index-keys index rect))
+      (push value (gethash key buckets)))))
+
+(defun quiver--route-index-near (index rect)
+  "Return unique entries in INDEX's cells intersected by RECT."
+  (let ((buckets (quiver--route-index-buckets index))
+        (keys (quiver--route-index-keys index rect)))
+    ;; Most sampled segments stay within one cell. Avoid allocating a
+    ;; deduplication table on that common path.
+    (if (null (cdr keys))
+        (gethash (car keys) buckets)
+      (let ((seen (make-hash-table :test #'eq))
+            values)
+        (dolist (key keys)
+          (dolist (value (gethash key buckets))
+            (unless (gethash value seen)
+              (puthash value t seen)
+              (push value values))))
+        values))))
+
+(defun quiver--route-point (curve fraction)
+  "Evaluate the cubic CURVE at FRACTION."
+  (let* ((u (- 1.0 fraction))
+         (a (* u u u))
+         (b (* 3.0 u u fraction))
+         (c (* 3.0 u fraction fraction))
+         (d (* fraction fraction fraction)))
+    (cons (+ (* a (aref curve 0)) (* b (aref curve 2))
+             (* c (aref curve 4)) (* d (aref curve 6)))
+          (+ (* a (aref curve 1)) (* b (aref curve 3))
+             (* c (aref curve 5)) (* d (aref curve 7))))))
+
+(defun quiver--route-segments (curve)
+  "Approximate CURVE by a fixed, ordered set of line segments."
+  (let ((previous (quiver--route-point curve 0.0))
+        segments)
+    (dotimes (i quiver--routing-samples)
+      (let ((next (quiver--route-point
+                   curve (/ (float (1+ i)) quiver--routing-samples))))
+        (push (vector (car previous) (cdr previous) (car next) (cdr next))
+              segments)
+        (setq previous next)))
+    (nreverse segments)))
+
+(defun quiver--segment-bounds (segment &optional margin)
+  "Return SEGMENT's bounding rectangle expanded by MARGIN."
+  (let ((m (or margin 0.0))
+        (x0 (aref segment 0)) (y0 (aref segment 1))
+        (x1 (aref segment 2)) (y1 (aref segment 3)))
+    (list (- (min x0 x1) m) (- (min y0 y1) m)
+          (+ (max x0 x1) m) (+ (max y0 y1) m))))
+
+(defun quiver--segment-length (segment)
+  "Return SEGMENT's Euclidean length."
+  (let ((dx (- (aref segment 2) (aref segment 0)))
+        (dy (- (aref segment 3) (aref segment 1))))
+    (sqrt (+ (* dx dx) (* dy dy)))))
+
+(defun quiver--segment-rect-p (segment rect margin)
+  "Whether SEGMENT intersects RECT expanded by MARGIN.
+Clip the segment parameter against each axis, including degenerate
+horizontal and vertical segments.  Thin glyphs cannot fall between
+two sampled endpoints merely because neither endpoint is inside."
+  (let ((enter 0.0) (leave 1.0))
+    (catch 'outside
+      (dotimes (axis 2)
+        (let* ((p (aref segment axis))
+               (delta (- (aref segment (+ axis 2)) p))
+               (low (- (nth axis rect) margin))
+               (high (+ (nth (+ axis 2) rect) margin)))
+          (if (zerop delta)
+              (unless (<= low p high) (throw 'outside nil))
+            (let ((a (/ (- low p) (float delta)))
+                  (b (/ (- high p) (float delta))))
+              (setq enter (max enter (min a b))
+                    leave (min leave (max a b)))
+              (when (> enter leave) (throw 'outside nil))))))
+      t)))
+
+(defun quiver--segment-orientation (segment x y)
+  "Signed orientation of point X,Y relative to SEGMENT."
+  (- (* (- (aref segment 2) (aref segment 0)) (- y (aref segment 1)))
+     (* (- (aref segment 3) (aref segment 1)) (- x (aref segment 0)))))
+
+(defun quiver--segments-cross-p (a b)
+  "Whether A and B cross strictly in their interiors.
+Shared ends and collinear segments are not crossings; proximity is
+measured separately."
+  (and (< (* (quiver--segment-orientation a (aref b 0) (aref b 1))
+             (quiver--segment-orientation a (aref b 2) (aref b 3))) 0)
+       (< (* (quiver--segment-orientation b (aref a 0) (aref a 1))
+             (quiver--segment-orientation b (aref a 2) (aref a 3))) 0)))
+
+(defun quiver--segment-distance-squared (x y segment)
+  "Squared distance from X,Y to the closest point on SEGMENT."
+  (let* ((ax (aref segment 0)) (ay (aref segment 1))
+         (dx (- (aref segment 2) ax)) (dy (- (aref segment 3) ay))
+         (length (+ (* dx dx) (* dy dy)))
+         (fraction (if (zerop length) 0.0
+                     (quiver--clamp (/ (+ (* (- x ax) dx) (* (- y ay) dy))
+                                       (float length)) 0.0 1.0)))
+         (ex (- x (+ ax (* fraction dx))))
+         (ey (- y (+ ay (* fraction dy)))))
+    (+ (* ex ex) (* ey ey))))
+
+(defun quiver--route-measure (curve source target obstacles paths)
+  "Measure CURVE against SOURCE, TARGET, OBSTACLES and prior PATHS.
+The indexes hold displayed rectangles and sampled line segments.
+Return [endpoint-hits glyph-hits blocked-length crossings near-length
+length].  Values approximate the cubic centerline, not its exact native
+raster or arrowhead.  Do not penalize its own endpoint glyphs."
+  (cl-incf quiver--routing-evaluations)
+  (let* ((stroke (/ (quiver--clamp quiver-line-width 0.1 20.0) 2.0))
+         (clearance (min stroke (* 0.75 (max 0.5 quiver-arrow-gap))))
+         (near (max (* 2.0 stroke) (min 12.0 (max 1.0 quiver-lane-spacing))))
+         (near2 (* near near))
+         (hits (make-hash-table :test #'eq))
+         (endpoint-hits 0) (blocked 0.0) (crossings 0) (near-length 0.0)
+         (length 0.0))
+    (dolist (segment (quiver--route-segments curve))
+      (let ((distance (quiver--segment-length segment))
+            (blocked-p nil) (near-p nil))
+        (cl-incf length distance)
+        (when (or (quiver--segment-rect-p segment source clearance)
+                  (quiver--segment-rect-p segment target clearance))
+          (cl-incf endpoint-hits))
+        (dolist (rect (quiver--route-index-near
+                       obstacles (quiver--segment-bounds segment stroke)))
+          (unless (or (quiver--rect-overlap-p rect source)
+                      (quiver--rect-overlap-p rect target))
+            (when (quiver--segment-rect-p segment rect stroke)
+              (puthash rect t hits)
+              (setq blocked-p t))))
+        (when blocked-p (cl-incf blocked distance))
+        (let ((x (/ (+ (aref segment 0) (aref segment 2)) 2.0))
+              (y (/ (+ (aref segment 1) (aref segment 3)) 2.0)))
+          (dolist (other (quiver--route-index-near
+                          paths (quiver--segment-bounds segment near)))
+            (when (quiver--segments-cross-p segment other)
+              (cl-incf crossings))
+            (when (< (quiver--segment-distance-squared x y other) near2)
+              (setq near-p t))))
+        (when near-p (cl-incf near-length distance))))
+    (vector endpoint-hits (hash-table-count hits) blocked crossings
+            near-length length)))
+
+(defun quiver--route-cost (metrics)
+  "Return the soft cost of sampled route METRICS.
+Endpoint clearance is compared separately.  Favor unobstructed,
+noncrossing paths, and penalize excessive detours."
+  (+ (* 4.0 (aref metrics 1)) (* 6.0 (aref metrics 2))
+     (* 60.0 (aref metrics 3)) (* 2.0 (aref metrics 4))
+     (* 0.2 (aref metrics 5))))
+
+(defun quiver--route-better-p (candidate incumbent)
+  "Whether CANDIDATE strictly improves INCUMBENT's sampled metrics."
+  (or (< (aref candidate 0) (aref incumbent 0))
+      (and (= (aref candidate 0) (aref incumbent 0))
+           (< (quiver--route-cost candidate)
+              (- (quiver--route-cost incumbent) 0.001)))))
+
+(defun quiver--route-port (rect side gap)
+  "Return [x y outward-dx outward-dy] on RECT's SIDE at GAP."
+  (let ((x (quiver--rect-mid rect 0)) (y (quiver--rect-mid rect 1)))
+    (pcase side
+      ('top (vector x (- (nth 1 rect) gap) 0.0 -1.0))
+      ('bottom (vector x (+ (nth 3 rect) gap) 0.0 1.0))
+      ('left (vector (- (nth 0 rect) gap) y -1.0 0.0))
+      ('right (vector (+ (nth 2 rect) gap) y 1.0 0.0)))))
+
+(defun quiver--port-room (port width height inset)
+  "Available outward tangent depth for PORT in WIDTH by HEIGHT."
+  (let ((x (aref port 0)) (y (aref port 1)))
+    (when (and (<= inset x (- width inset))
+               (<= inset y (- height inset)))
+      (cond ((< (aref port 2) 0) (- x inset))
+            ((> (aref port 2) 0) (- width x inset))
+            ((< (aref port 3) 0) (- y inset))
+            (t (- height y inset))))))
+
+(defun quiver--route-between-ports (a b width height inset)
+  "Connect ports A and B with outward controls and inward arrival tangent."
+  (let ((aroom (quiver--port-room a width height inset))
+        (broom (quiver--port-room b width height inset)))
+    (when (and aroom broom (>= aroom 3.0) (>= broom 3.0))
+      (let* ((dx (- (aref a 0) (aref b 0)))
+             (dy (- (aref a 1) (aref b 1)))
+             (desired (quiver--clamp (* 0.27 (sqrt (+ (* dx dx) (* dy dy))))
+                                     8.0 70.0))
+             (ad (min desired aroom))
+             (bd (min desired broom)))
+        (quiver--float-vector
+         (aref a 0) (aref a 1)
+         (+ (aref a 0) (* ad (aref a 2))) (+ (aref a 1) (* ad (aref a 3)))
+         (+ (aref b 0) (* bd (aref b 2))) (+ (aref b 1) (* bd (aref b 3)))
+         (aref b 0) (aref b 1))))))
+
+(defun quiver--route-candidates (source target width height baseline)
+  "Return at most 21 bounded cubic alternatives, BASELINE first.
+Same-edge compact/deeper lanes and mixed-edge tangents share the
+native single-cubic contract.  Keep the baseline on a score tie."
+  (let ((gap (max 0.5 quiver-arrow-gap))
+        (inset (+ 0.5 (/ (quiver--clamp quiver-line-width 0.1 20.0) 2.0)))
+        (sides '(top bottom left right))
+        candidates)
+    (dolist (side sides)
+      (let ((room (quiver--route-room source target side width height gap inset))
+            (a (quiver--route-port source side gap))
+            (b (quiver--route-port target side gap)))
+        (when (and (>= room 3.0)
+                   (quiver--port-room a width height inset)
+                   (quiver--port-room b width height inset))
+          (let ((desired (quiver--route-bend source target side)))
+            (dolist (depth (list (min desired room) (min (+ desired 24.0) room)))
+              (push (quiver--adaptive-curve source target side depth 0.5 gap)
+                    candidates)))))
+      (dolist (arrival sides)
+        (unless (eq side arrival)
+          (when-let* ((curve (quiver--route-between-ports
+                              (quiver--route-port source side gap)
+                              (quiver--route-port target arrival gap)
+                              width height inset)))
+            (push curve candidates)))))
+    (delete-dups (cons baseline (nreverse candidates)))))
+
+(defun quiver--index-route (index curve)
+  "Add CURVE's sampled path segments to INDEX."
+  (dolist (segment (quiver--route-segments curve))
+    (quiver--route-index-add index (quiver--segment-bounds segment) segment)))
+
+(defun quiver--obstacle-routes (source targets width height limit obstacles prior)
+  "Improve bounded adaptive routes with OBSTACLES and prior curves.
+Keep the original arrow selection and ordering, including any routes
+beyond the optimization budget.  Geometry and ties are deterministic."
+  (let* ((routes (quiver--adaptive-routes source targets width height limit))
+         (ordered (sort (copy-sequence routes)
+                        (lambda (a b)
+                          (let ((ad (quiver--target-distance source (car a)))
+                                (bd (quiver--target-distance source (car b))))
+                            (if (= ad bd) (quiver--rect-less-p (car a) (car b))
+                              (< ad bd))))))
+         (count (min (length ordered) quiver--routing-optimized-limit))
+         (rect-index (quiver--route-index width height))
+         (path-index (quiver--route-index width height))
+         (rects (append (cl-subseq obstacles 0 (min (length obstacles)
+                                                   quiver--routing-obstacle-budget))
+                        (mapcar #'car routes))))
+    (dolist (rect (delete-dups rects))
+      (quiver--route-index-add rect-index rect rect))
+    (dolist (curve prior)
+      (quiver--index-route path-index curve))
+    (dolist (route (nthcdr count ordered))
+      (quiver--index-route path-index (cdr route)))
+    (dolist (route (cl-subseq ordered 0 count))
+      (let* ((target (car route))
+             (best (cdr route))
+             (score (quiver--route-measure best source target rect-index path-index)))
+        (dolist (candidate (cdr (quiver--route-candidates
+                                 source target width height best)))
+          (let ((metrics (quiver--route-measure
+                          candidate source target rect-index path-index)))
+            (when (quiver--route-better-p metrics score)
+              (setq best candidate score metrics))))
+        (setcdr route best)
+        (quiver--index-route path-index best)))
+    (mapcar #'cdr routes)))
+
+(defun quiver--route-curves (source targets width height limit &optional obstacles prior)
+  "Arrange up to LIMIT visible connections inside WIDTH by HEIGHT.
+OBSTACLES and PRIOR curves are used only by obstacle-aware routing.
+The legacy classic and adaptive modes retain their original geometry."
   (when (and source (> limit 0) (>= width 3) (>= height 3))
-    (if (eq quiver-routing 'classic)
-        (let (result)
-          (dolist (target targets)
-            (when (< (length result) limit)
-              (when-let* ((curve (quiver--curve source target width height (length result))))
-                (push curve result))))
-          (nreverse result))
-      (let ((gap (max 0.5 quiver-arrow-gap))
-            (inset (+ 0.5 (/ (quiver--clamp quiver-line-width 0.1 20.0) 2.0)))
-            (count 0) groups)
-        (dolist (target (quiver--ordered-targets source targets))
-          (when (< count limit)
-            (when-let* ((side (quiver--route-side source target width height gap inset)))
-              (push target (alist-get side groups))
-              (cl-incf count))))
-        (cl-loop for side in '(top bottom left right)
-                 for group = (nreverse (alist-get side groups))
-                 when group append (quiver--route-group source group side
-                                                        width height gap inset))))))
+    (pcase quiver-routing
+      ('classic
+       (let (result)
+         (dolist (target targets)
+           (when (< (length result) limit)
+             (when-let* ((curve (quiver--curve source target width height (length result))))
+               (push curve result))))
+         (nreverse result)))
+      ('obstacle-aware
+       (quiver--obstacle-routes source targets width height limit obstacles prior))
+      (_ (mapcar #'cdr (quiver--adaptive-routes source targets width height limit))))))
 
 (defun quiver--visible-target-rects (ranges window width height)
   "Collect visible endpoint rectangles for RANGES in WINDOW.
@@ -413,15 +761,15 @@ by buffer position, then require a real glyph rectangle."
                         (quiver--edge-width edges) (quiver--edge-height edges)))
 
 (defun quiver--spanning-layout (session)
-  "Return same-document text clips in SESSION's frame, owner first.
-The window order is deterministic for the current layout.  Do not
-select windows or search other frames, buffers or minibuffers."
+  "Return endpoint-document text clips in SESSION's frame, owner first.
+The order is deterministic.  Never select windows, open files or
+search other frames or minibuffers."
   (let ((owner (quiver--session-window session))
-        (buffer (quiver--session-buffer session)))
+        (buffers (quiver--session-buffers session)))
     (cl-loop for window in (window-list (window-frame owner) 'never owner)
              when (and (window-live-p window)
                        (not (window-minibuffer-p window))
-                       (eq (window-buffer window) buffer))
+                       (memq (window-buffer window) buffers))
              collect (cons window (window-inside-pixel-edges window)))))
 
 (defun quiver--place-range (range layout)
@@ -460,6 +808,103 @@ markers or native resources."
     (vconcat (cl-loop for value across curve
                       for i from 0 collect (+ value (if (= (% i 2) 0) dx dy))))))
 
+(defun quiver--clip-obstacle (rect edges)
+  "Intersect frame-relative RECT with EDGES and return clip-local coordinates."
+  (let ((left (max (nth 0 rect) (nth 0 edges)))
+        (top (max (nth 1 rect) (nth 1 edges)))
+        (right (min (nth 2 rect) (nth 2 edges)))
+        (bottom (min (nth 3 rect) (nth 3 edges))))
+    (when (and (< left right) (< top bottom))
+      (list (- left (nth 0 edges)) (- top (nth 1 edges))
+            (- right (nth 0 edges)) (- bottom (nth 1 edges))))))
+
+(defun quiver--window-obstacles (window edges quota)
+  "Sample real displayed glyphs in WINDOW within EDGES, using QUOTA probes.
+Include the strips between the window's full and text edges as soft
+obstacles.  Dense buffers are deterministically subsampled; do not
+invent glyph extents for characters without a real displayed position."
+  (let* ((text (window-inside-pixel-edges window))
+         (outer (window-pixel-edges window))
+         (x (nth 0 text)) (y (nth 1 text))
+         (width (quiver--edge-width text))
+         (height (quiver--edge-height text))
+         (strips (list
+                  (list (nth 0 outer) (nth 1 outer) x (nth 3 outer))
+                  (list (nth 2 text) (nth 1 outer) (nth 2 outer) (nth 3 outer))
+                  (list x (nth 1 outer) (nth 2 text) y)
+                  (list x (nth 3 text) (nth 2 text) (nth 3 outer))))
+         (rects (delq nil (mapcar (lambda (rect) (quiver--clip-obstacle rect edges))
+                                  strips))))
+    (when (and (> quota 0) (> width 0) (> height 0)
+               (quiver--rect-overlap-p text edges))
+      (with-current-buffer (window-buffer window)
+        (let* ((start (max (point-min) (window-start window)))
+               (end (min (point-max) (or (window-end window) start)))
+               (stride (max 1 (ceiling (max 0 (- end start)) quota))))
+          (cl-loop for position from start below end by stride
+                   repeat quota do
+                   (cl-incf quiver--routing-glyph-probes)
+                   (unless (memq (char-after position) '(32 9 10 13))
+                     (when-let* ((glyph (quiver--glyph position window)))
+                       (let* ((gx (nth 0 glyph)) (gy (nth 1 glyph))
+                              (rect (list (+ x (max 0 gx)) (+ y (max 0 gy))
+                                          (+ x (min width (+ gx (nth 2 glyph))))
+                                          (+ y (min height (+ gy (nth 3 glyph)))))))
+                         (when-let* ((clipped (quiver--clip-obstacle rect edges)))
+                           (push clipped rects)))))))))
+    (nreverse rects)))
+
+(defun quiver--routing-obstacles (session edges)
+  "Collect a bounded sample of actual text and window chrome in SESSION's clip.
+Consider ordinary windows in the same frame, including unrelated panes
+between endpoints.  Never select windows or inspect another frame.
+Non-graphical or unavailable display geometry provides no text obstacles."
+  (let* ((owner (quiver--session-window session))
+         (frame (window-frame owner)))
+    (when (display-graphic-p frame)
+      (let* ((windows
+              (cl-loop for window in (window-list frame 'never owner)
+                       when (and (window-live-p window)
+                                 (not (window-minibuffer-p window))
+                                 (quiver--rect-overlap-p (window-pixel-edges window) edges))
+                       collect window into result
+                       when (>= (length result) quiver--routing-window-budget)
+                       return result
+                       finally return result))
+             (quota (if windows (floor quiver--routing-glyph-budget (length windows)) 0))
+             (rects (cl-loop for window in windows append
+                             (condition-case nil
+                                 (quiver--window-obstacles window edges quota)
+                               (error nil)))))
+        (setq rects (delete-dups rects))
+        (cl-subseq rects 0 (min (length rects) quiver--routing-obstacle-budget))))))
+
+(defun quiver--route-in-session (session source targets edges limit &optional prior)
+  "Route SESSION's endpoints in EDGES with LIMIT, avoiding PRIOR curves.
+For obstacle-aware routing retain only two measured input sets, enough
+for the local and expanded clips.  Re-measure displayed glyphs before
+reusing a route rather than trusting incomplete viewport invalidation."
+  (let ((width (quiver--edge-width edges)) (height (quiver--edge-height edges)))
+    (if (not (eq quiver-routing 'obstacle-aware))
+        (quiver--route-curves source targets width height limit)
+      (when (and source targets (> limit 0) (>= width 3) (>= height 3))
+        (let* ((obstacles (quiver--routing-obstacles session edges))
+               (key (list source targets edges limit prior obstacles
+                          quiver-line-width quiver-arrow-gap quiver-lane-spacing))
+               (cache (quiver--session-route-cache session))
+               (entry (assoc key cache)))
+          (if entry
+              (progn
+                (cl-incf quiver--routing-cache-hits)
+                (setf (quiver--session-route-cache session)
+                      (cons entry (delq entry cache)))
+                (cdr entry))
+            (let ((curves (quiver--route-curves source targets width height limit
+                                                obstacles prior)))
+              (setf (quiver--session-route-cache session)
+                    (cons (cons key curves) (when cache (list (car cache)))))
+              curves)))))))
+
 (defun quiver--local-geometry (session limit)
   "Compute SESSION's original window-local geometry with arrow LIMIT."
   (let* ((window (quiver--session-window session))
@@ -473,15 +918,15 @@ markers or native resources."
                   ((quiver--session-calibration session)
                    (list (quiver--float-vector 20 20 100 20 100 80 160 80)))
                   ((and source (> limit 0))
-                   (quiver--route-curves
-                    source
+                   (quiver--route-in-session
+                    session source
                     (quiver--visible-target-rects
                      (quiver--session-targets session) window width height)
-                    width height limit)))))
+                    edges limit)))))
     (list :clip (quiver--edges-to-clip edges) :curves curves :source source)))
 
 (defun quiver--spanning-geometry (session limit)
-  "Compute same-document geometry for SESSION across ordinary splits.
+  "Compute endpoint geometry for SESSION across ordinary splits.
 Use one placement per semantic endpoint, preferring the owner window.
 If the owner lacks a reference, prefer a placement alongside the
 definition before considering other windows.  Local curves retain their
@@ -508,35 +953,35 @@ This private path does not change semantic activation or native ownership."
                     (lambda (target) (eq window (quiver--placement-window target)))
                     targets))
            (local-curves
-            (quiver--route-curves local-source
-                                  (mapcar #'quiver--placement-rect local)
-                                  (quiver--edge-width local-edges)
-                                  (quiver--edge-height local-edges) limit))
+            (quiver--route-in-session session local-source
+                                      (mapcar #'quiver--placement-rect local)
+                                      local-edges limit))
            (remaining (- limit (length local-curves)))
            (edges local-edges)
            (curves local-curves))
       (when (and remote (> remaining 0))
         (let* ((expanded (quiver--bounding-edges
                           (cons local-edges (mapcar #'quiver--placement-edges remote))))
-               (spanning (quiver--route-curves
-                          (quiver--placement-in-clip source expanded)
+               (translated-local
+                (mapcar (lambda (curve)
+                          (quiver--curve-in-clip curve local-edges expanded))
+                        local-curves))
+               (spanning (quiver--route-in-session
+                          session (quiver--placement-in-clip source expanded)
                           (mapcar (lambda (target)
                                     (quiver--placement-in-clip target expanded))
                                   remote)
-                          (quiver--edge-width expanded)
-                          (quiver--edge-height expanded) remaining)))
+                          expanded remaining translated-local)))
           (when spanning
             (setq edges expanded
-                  curves (append
-                          (mapcar (lambda (curve)
-                                    (quiver--curve-in-clip curve local-edges expanded))
-                                  local-curves)
-                          spanning)))))
+                  curves (append translated-local spanning)))))
       (list :clip (quiver--edges-to-clip edges) :curves curves
             :source (quiver--placement-in-clip source edges)))))
 
 (defun quiver--session-geometry (session)
   "Compute SESSION's geometry without touching renderer resources."
+  (unless (eq quiver-routing 'obstacle-aware)
+    (setf (quiver--session-route-cache session) nil))
   (let ((limit (max 0 (min 100 quiver-max-arrows))))
     (or (and (quiver--session-spanning session)
              (not (quiver--session-calibration session))
@@ -672,7 +1117,9 @@ Manual sessions remain pinned to their window even when another split is
 selected.  Automatic sessions must still belong to the current scope."
   (when (quiver--session-owned-p session)
     (cond
-     ((not (quiver--window-valid-p session))
+     ((or (not (quiver--window-valid-p session))
+          (let ((validate (quiver--session-validity-function session)))
+            (and validate (not (funcall validate)))))
       (quiver--clear-session session)
       nil)
      ((or (not (eq (frame-visible-p
@@ -756,10 +1203,10 @@ With no EXPECTED, refresh the current session for developer convenience."
     (quiver--queue-session (cdr entry))))
 
 (defun quiver--buffer-changed (&rest _)
-  "Queue only sessions displaying the edited buffer."
+  "Queue only sessions whose owner or endpoints use the edited buffer."
   (dolist (entry quiver--sessions)
     (let ((session (cdr entry)))
-      (when (eq (current-buffer) (quiver--session-buffer session))
+      (when (memq (current-buffer) (quiver--session-buffers session))
         (quiver--queue-session session)))))
 
 (defun quiver--window-scrolled (window &rest _)
@@ -773,7 +1220,8 @@ An ordinary local drawing still observes only its own window's scroll."
                      (window-live-p owner)
                      (window-live-p window)
                      (eq (window-frame owner) (window-frame window))
-                     (eq (quiver--session-buffer session) (window-buffer window))))
+                     (memq (window-buffer window)
+                           (quiver--session-buffers session))))
         (quiver--queue-session session)))))
 
 (defun quiver--poll-geometry (expected)
@@ -811,7 +1259,7 @@ geometry key is sampled on the Emacs thread, never from a GTK callback."
   "Retire sessions displaying the buffer that changes mode or dies."
   (let ((buffer (current-buffer)))
     (quiver--clear-matching
-     (lambda (session) (eq buffer (quiver--session-buffer session))))))
+     (lambda (session) (memq buffer (quiver--session-buffers session))))))
 
 (defun quiver--install-hooks (buffer)
   "Install shared renderer hooks and BUFFER-local lifecycle hooks."
@@ -834,7 +1282,7 @@ geometry key is sampled on the Emacs thread, never from a GTK callback."
   (dolist (buffer buffers)
     (when (and (buffer-live-p buffer)
                (not (cl-some (lambda (entry)
-                               (eq buffer (quiver--session-buffer (cdr entry))))
+                               (memq buffer (quiver--session-buffers (cdr entry))))
                              quiver--sessions)))
       (with-current-buffer buffer
         (remove-hook 'after-change-functions #'quiver--buffer-changed t)
@@ -874,7 +1322,7 @@ geometry key is sampled on the Emacs thread, never from a GTK callback."
     ;; Invalidate every retiring owner before running backend callbacks.
     (setq quiver--sessions (nreverse retained))
     (quiver--remove-unused-hooks
-     (delete-dups (mapcar #'quiver--session-buffer retired)))
+     (delete-dups (apply #'append (mapcar #'quiver--session-buffers retired))))
     (dolist (session retired)
       (quiver--release-session session))))
 
@@ -903,7 +1351,7 @@ Only factory-backed independent renderers may coexist."
   "Attach a drawing session to WINDOW for SOURCE and TARGETS.
 When REPLACE-ALL is non-nil, preserve the manual API's replacement
 semantics.  Otherwise never displace any existing owner.
-Private SPANNING permits same-document placements in other splits."
+Private SPANNING permits document-qualified placements in other splits."
   (unless (and (window-live-p window) (not (window-minibuffer-p window)))
     (user-error "Choose a live ordinary window"))
   (let* ((buffer (window-buffer window))
@@ -913,9 +1361,9 @@ Private SPANNING permits same-document placements in other splits."
          source-range target-ranges session ok)
     (unwind-protect
         (progn
-          (setq source-range (quiver--make-range source buffer))
+          (setq source-range (quiver--make-endpoint-range source buffer spanning))
           (dolist (range targets)
-            (push (quiver--make-range range buffer) target-ranges))
+            (push (quiver--make-endpoint-range range buffer spanning) target-ranges))
           (unless (or replace-all
                       (quiver--session-slot-available-p window descriptor))
             (user-error "Another drawing session owns the native renderer"))
@@ -942,7 +1390,7 @@ Private SPANNING permits same-document placements in other splits."
             (funcall (quiver--renderer-bind renderer) frame)
             (unless (quiver--session-owned-p session)
               (error "Drawing session retired during native attachment"))
-            (quiver--install-hooks buffer)
+            (mapc #'quiver--install-hooks (quiver--session-buffers session))
             (quiver--watch-geometry session)
             (unless (quiver--session-owned-p session)
               (error "Drawing session retired during geometry inspection"))

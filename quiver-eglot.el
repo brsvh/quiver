@@ -33,8 +33,8 @@
 
 (defcustom quiver-eglot-reference-fallback t
   "Use references when the server does not support document highlights.
-Only current-document locations are retained.  This can be more expensive
-than documentHighlight because the server may search the whole workspace."
+In window connection scope only current-document locations are retained.
+Frame scope explicitly requests workspace references when supported."
   :type 'boolean :group 'quiver)
 
 (defvar-local quiver-eglot--last-status nil)
@@ -91,14 +91,21 @@ when requests are outstanding."
                           (eglot-server-capable :definitionProvider)
                           (eglot-server-capable :documentHighlightProvider)
                           (eglot-server-capable :referencesProvider)
-                          quiver-eglot-reference-fallback))))
+                          quiver-eglot-reference-fallback
+                          (quiver-query-document-scope query)))))
       (quiver-lsp--request
        query server methods (and methods (quiver-eglot--params query))
        #'quiver-eglot--range
        (lambda (method params complete) (quiver-eglot--send server method params complete))
        #'quiver-eglot--context
        (lambda (value) (setq quiver-eglot--last-status value))
-       deliver))))
+       deliver
+       (and methods
+            (quiver-lsp--remote-converter
+             query
+             (lambda () (quiver-lsp--get (eglot--TextDocumentIdentifier) :uri))
+             #'eglot--signal-textDocument/didChange
+             #'quiver-eglot--range))))))
 
 (defun quiver-eglot--context ()
   "Identify the current Eglot connection for semantic cache invalidation."
@@ -115,7 +122,8 @@ when requests are outstanding."
   (interactive)
   (unless (eglot-managed-p) (user-error "Start Eglot in this buffer first"))
   (setq-local quiver-provider-function #'quiver-eglot-provider
-              quiver-provider-context-function #'quiver-eglot--context)
+              quiver-provider-context-function #'quiver-eglot--context
+              quiver--provider-document-aware t)
   (add-hook 'eglot-managed-mode-hook #'quiver-eglot--disconnect nil t)
   (quiver-mode 1))
 
@@ -127,6 +135,7 @@ when requests are outstanding."
   (when (eq quiver-provider-function #'quiver-eglot-provider)
     (quiver-mode -1)
     (kill-local-variable 'quiver-provider-function)
+    (kill-local-variable 'quiver--provider-document-aware)
     (when (eq quiver-provider-context-function #'quiver-eglot--context)
       (kill-local-variable 'quiver-provider-context-function)))
   (setq quiver-eglot--last-status nil))

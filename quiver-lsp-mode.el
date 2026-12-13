@@ -51,7 +51,8 @@
   :type 'number :group 'quiver)
 
 (defcustom quiver-lsp-mode-reference-fallback t
-  "Use references when document highlights are unsupported."
+  "Use references when document highlights are unsupported.
+Frame connection scope explicitly requests workspace references when supported."
   :type 'boolean :group 'quiver)
 
 (defvar-local quiver-lsp-mode--last-status nil)
@@ -80,14 +81,14 @@ our conversions; never change the client's buffer-local settings."
      (cons #'lsp--utf-16-column #'lsp--move-to-utf-16-column))
     (_ nil)))
 
-(defun quiver-lsp-mode--methods (workspace)
-  "Return the supported semantic request methods for WORKSPACE."
+(defun quiver-lsp-mode--methods (workspace &optional documents)
+  "Return supported methods for WORKSPACE, including DOCUMENTS if requested."
   (let ((lsp--cur-workspace workspace))
     (quiver-lsp--methods
      (lsp-feature? "textDocument/definition")
      (lsp-feature? "textDocument/documentHighlight")
      (lsp-feature? "textDocument/references")
-     quiver-lsp-mode-reference-fallback)))
+     quiver-lsp-mode-reference-fallback documents)))
 
 (defun quiver-lsp-mode--params (query workspace codec)
   "Flush pending edits for WORKSPACE and build parameters at QUERY's point.
@@ -153,7 +154,8 @@ Call DELIVER with the result and return a cancellation function when pending."
   (with-current-buffer (quiver-query-buffer query)
     (let* ((workspace (quiver-lsp-mode--context))
            (codec (and workspace (quiver-lsp-mode--encoding-functions workspace)))
-           (methods (and codec (quiver-lsp-mode--methods workspace))))
+           (methods (and codec (quiver-lsp-mode--methods
+                                workspace (quiver-query-document-scope query)))))
       (quiver-lsp--request
        query workspace methods (and methods (quiver-lsp-mode--params query workspace codec))
        (lambda (range allow-empty) (quiver-lsp-mode--range range codec allow-empty))
@@ -161,7 +163,16 @@ Call DELIVER with the result and return a cancellation function when pending."
          (quiver-lsp-mode--send workspace method params complete))
        #'quiver-lsp-mode--context
        (lambda (value) (setq quiver-lsp-mode--last-status value))
-       deliver))))
+       deliver
+       (and methods
+            (quiver-lsp--remote-converter
+             query
+             (lambda () (let ((lsp--cur-workspace workspace)) (lsp--buffer-uri)))
+             (lambda () (let ((lsp--cur-workspace workspace)) (lsp--flush-delayed-changes)))
+             (lambda (range allow-empty)
+               (when-let* ((target-workspace (quiver-lsp-mode--context))
+                           (target-codec (quiver-lsp-mode--encoding-functions target-workspace)))
+                 (quiver-lsp-mode--range range target-codec allow-empty)))))))))
 
 (defun quiver-lsp-mode--available-p ()
   "Return non-nil when the installed client has the required APIs."
@@ -187,7 +198,8 @@ A different Quiver provider is never replaced automatically."
               (eq quiver-provider-function #'quiver-lsp-mode-provider))
     (user-error "A different Quiver provider is already active"))
   (setq-local quiver-provider-function #'quiver-lsp-mode-provider
-              quiver-provider-context-function #'quiver-lsp-mode--context)
+              quiver-provider-context-function #'quiver-lsp-mode--context
+              quiver--provider-document-aware t)
   ;; Separate disconnect hook: the setup hook may be registered globally.
   (add-hook 'lsp-managed-mode-hook #'quiver-lsp-mode--disconnect nil t)
   (quiver-mode 1))
@@ -205,6 +217,7 @@ A different Quiver provider is never replaced automatically."
   (when (eq quiver-provider-function #'quiver-lsp-mode-provider)
     (quiver-mode -1)
     (kill-local-variable 'quiver-provider-function)
+    (kill-local-variable 'quiver--provider-document-aware)
     (when (eq quiver-provider-context-function #'quiver-lsp-mode--context)
       (kill-local-variable 'quiver-provider-context-function)))
   (setq quiver-lsp-mode--last-status nil))

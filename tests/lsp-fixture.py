@@ -2,8 +2,29 @@
 import json
 import re
 import sys
+from urllib.parse import urlsplit
 
 documents = {}
+
+# Explicit fixture identities, not a search for matching names in open
+# files. The same spelling in shadow.qv denotes an independent binding.
+CROSS_DOCUMENTS = {"definition.qv", "reference.qv"}
+
+
+def role(uri):
+    return urlsplit(uri).path.rsplit("/", 1)[-1]
+
+
+def symbol(uri):
+    return "linked" if role(uri) in CROSS_DOCUMENTS | {"shadow.qv"} else "foo"
+
+
+def binding_documents(uri):
+    if role(uri) not in CROSS_DOCUMENTS:
+        return [uri]
+    return sorted((candidate for candidate in documents
+                   if role(candidate) in CROSS_DOCUMENTS),
+                  key=lambda candidate: (role(candidate) != "definition.qv", candidate))
 
 
 def receive():
@@ -26,10 +47,10 @@ def column(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def ranges(text):
+def ranges(text, name="foo"):
     out = []
     for number, line in enumerate(text.splitlines()):
-        for match in re.finditer(r"\bfoo\b", line):
+        for match in re.finditer(rf"\b{re.escape(name)}\b", line):
             out.append(
                 {
                     "start": {"line": number, "character": column(line[:match.start()])},
@@ -56,22 +77,29 @@ while message := receive():
         documents[doc["uri"]] = doc["text"]
     elif method == "textDocument/didChange":
         documents[params["textDocument"]["uri"]] = params["contentChanges"][-1]["text"]
+    elif method == "textDocument/didClose":
+        documents.pop(params["textDocument"]["uri"], None)
     elif method in ("textDocument/definition", "textDocument/documentHighlight", "textDocument/references"):
         uri = params["textDocument"]["uri"]
-        found = ranges(documents[uri])
+        found = ranges(documents[uri], symbol(uri))
         pos = params["position"]
         valid = any(r["start"]["line"] == pos["line"] and
                     r["start"]["character"] <= pos["character"] < r["end"]["character"]
                     for r in found)
         result = None
         if valid:
+            candidates = binding_documents(uri)
             if method == "textDocument/definition":
-                result = [{"targetUri": uri, "targetRange": found[0],
-                           "targetSelectionRange": found[0]}]
+                target = candidates[0]
+                definition = ranges(documents[target], symbol(target))[0]
+                result = [{"targetUri": target, "targetRange": definition,
+                           "targetSelectionRange": definition}]
             elif method == "textDocument/documentHighlight":
                 result = [{"range": r, "kind": 1} for r in found]
             else:
-                result = [{"uri": uri, "range": r} for r in found]
+                result = [{"uri": target, "range": r}
+                          for target in candidates
+                          for r in ranges(documents[target], symbol(target))]
         send(message_id, result)
     elif method == "exit":
         break

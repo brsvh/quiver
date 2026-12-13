@@ -1454,3 +1454,187 @@
              (should (= 1 quiver--requests))))
        (quiver-mode -1)
        (quiver-clear)))))
+
+;; A provider may return legacy local ranges alongside captured locations.
+(defvar-local quiver-test-cross-connection nil)
+(defun quiver-test-cross-context ()
+  quiver-test-cross-connection)
+
+(defvar-local quiver-test-cross-result nil)
+(defun quiver-test-cross-provider (_query deliver)
+  (funcall deliver quiver-test-cross-result)
+  nil)
+
+(defun quiver-test-cross-setup (file)
+  (setq-local buffer-file-name file
+              quiver-test-cross-connection 'shared
+              quiver-provider-function #'quiver-test-cross-provider
+              quiver-provider-context-function #'quiver-test-cross-context)
+  (set-buffer-modified-p nil))
+
+(ert-deftest quiver-cross-document-range-validation-is-document-specific ()
+  (quiver-test--with-buffer
+   (let ((origin (current-buffer))
+         (remote (generate-new-buffer " *Quiver remote validation*")))
+     (unwind-protect
+         (progn
+           (quiver-test-cross-setup "/tmp/quiver-local.qv")
+           (with-current-buffer remote
+             (insert "😀definition xyz")
+             (quiver-test-cross-setup "/tmp/quiver-remote.qv")
+             (setq-local quiver-mode t))
+           (let* ((query (make-quiver-query :buffer origin :position 2
+                                            :provider #'quiver-test-cross-provider
+                                            :context-function #'quiver-test-cross-context
+                                            :context 'shared))
+                  (snapshot (quiver-document-snapshot remote))
+                  (definition (make-quiver-location :document snapshot :range '(2 . 12)))
+                  (result (make-quiver-result :definition definition
+                                              :references '((1 . 4)))))
+             (should (equal definition (quiver-result-definition
+                                        (quiver--valid-result result query))))
+             ;; The identical integer offset in another file is not a
+             ;; reported occurrence in the activation document.
+             (should-not (quiver--valid-result
+                          (make-quiver-result :definition definition) query))
+             (should (quiver--result-live-p result))
+             (with-current-buffer remote
+               (setq-local quiver-test-cross-connection 'replacement))
+             (should-not (quiver--result-live-p result))
+             (let ((local (quiver--valid-result result query)))
+               (should-not (quiver-result-definition local))
+               (should (equal '((1 . 4)) (quiver-result-references local)))
+               (should (quiver-result-uncacheable local)))
+             (with-current-buffer remote
+               (setq-local quiver-test-cross-connection 'shared)
+               (setq-local buffer-file-name "/tmp/quiver-renamed.qv"))
+             (should-not (quiver--result-live-p result))
+             (with-current-buffer remote
+               (setq-local buffer-file-name "/tmp/quiver-remote.qv")
+               (narrow-to-region 2 (point-max)))
+             (should-not (quiver--result-live-p result))))
+       (with-current-buffer remote
+         (setq-local quiver-mode nil)
+         (set-buffer-modified-p nil))
+       (kill-buffer remote)))))
+
+(ert-deftest quiver-cross-document-spans-cache-scroll-and-retire-on-edit ()
+  (quiver-test--with-buffer
+   (let* ((origin (current-buffer))
+          (owner (selected-window))
+          (other (split-window-right))
+          (remote (generate-new-buffer " *Quiver remote definition*"))
+          (blank (generate-new-buffer " *Quiver unrelated view*"))
+          (quiver-connection-scope 'frame)
+          (quiver-backend 'auto)
+          (quiver-highlight-references nil)
+          (quiver--sessions nil)
+          (descriptor (quiver-test--visible-native-descriptor))
+          (quiver--renderers (list (cons (window-system) descriptor))))
+     (unwind-protect
+         (progn
+           (quiver-test-cross-setup "/tmp/quiver-reference.qv")
+           (with-current-buffer remote
+             (insert "😀foo definition")
+             (quiver-test-cross-setup "/tmp/quiver-definition.qv")
+             (quiver-mode 1))
+           (set-window-buffer other remote)
+           (setq quiver-test-cross-result
+                 (make-quiver-result
+                  :definition (make-quiver-location
+                               :document (quiver-document-snapshot remote)
+                               :range '(2 . 5))
+                  :references '((1 . 4))))
+           (quiver-mode 1)
+           (quiver-test--request-now owner)
+           (let* ((controller (quiver--controller-for-window owner))
+                  (session (quiver--controller-renderer controller))
+                  (range (quiver--session-source session))
+                  (accepted (quiver--controller-result controller)))
+             (should (eq remote (quiver--range-buffer range)))
+             (should (equal (list origin remote) (quiver--session-buffers session)))
+             (should (= 1 (length (quiver--controller-overlays controller))))
+             (cl-letf (((symbol-function 'window-inside-pixel-edges)
+                        (lambda (&optional window)
+                          (if (eq window owner) '(20 40 220 240) '(230 40 430 240))))
+                       ((symbol-function 'quiver--range-rect)
+                        (lambda (endpoint window _width _height)
+                          (when (eq (quiver--range-buffer endpoint) (window-buffer window))
+                            (if (eq window other) '(30 50 60 64) '(80 70 110 84))))))
+               (quiver--refresh session)
+               (should (= 1 (length (plist-get (quiver--session-last-geometry session) :curves))))
+               (should (equal [20.0 40.0 410.0 200.0]
+                              (plist-get (quiver--session-last-geometry session) :clip)))
+               (should (quiver--controller-native-ready controller))
+               (should-not (quiver--controller-overlays controller))
+               (quiver--cancel-redraw session)
+               (quiver--window-scrolled other)
+               (should (timerp (quiver--session-timer session)))
+               ;; Replacing the remote view changes placement, not semantics.
+               (set-window-buffer other blank)
+               (quiver--observe)
+               (quiver--refresh session)
+               (should-not (plist-get (quiver--session-last-geometry session) :curves))
+               (should (= 1 (length (quiver--controller-overlays controller))))
+               (set-window-buffer other remote)
+               (quiver--observe)
+               (quiver--refresh session)
+               (should (= 1 (length (plist-get (quiver--session-last-geometry session) :curves))))
+               (should (eq accepted (quiver--controller-result controller)))
+               (should (= 1 quiver--requests))
+               ;; Remote revision changes must synchronously retire the
+               ;; dependent owner, without leaving marker-tracked stale arrows.
+               (with-current-buffer remote (goto-char (point-min)) (insert "changed "))
+               (should-not (quiver--controller-owned-p controller))
+               (should-not (quiver--session-owned-p session))
+               (should-not (quiver--range-buffer range))
+               (should-not (quiver--cache-lookup (quiver--snapshot owner))))))
+       (quiver-mode -1)
+       (quiver-clear)
+       (when (buffer-live-p remote)
+         (with-current-buffer remote
+           (quiver-mode -1)
+           (set-buffer-modified-p nil))
+         (kill-buffer remote))
+       (kill-buffer blank)))))
+
+(ert-deftest quiver-cross-document-primary-identity-is-qualified ()
+  (quiver-test--with-buffer
+   (let ((origin (current-buffer))
+         (remote (generate-new-buffer " *Quiver identity target*")))
+     (unwind-protect
+         (progn
+           (quiver-test-cross-setup "/tmp/quiver-identity-source.qv")
+           (with-current-buffer remote
+             (insert "foo foo")
+             (quiver-test-cross-setup "/tmp/quiver-identity-target.qv")
+             (setq-local quiver-mode t))
+           (let* ((source-query
+                   (make-quiver-query :buffer origin
+                                      :provider #'quiver-test-cross-provider
+                                      :context-function #'quiver-test-cross-context
+                                      :context 'shared :generation 0))
+                  (target-query (copy-quiver-query source-query))
+                  (location (make-quiver-location
+                             :document (quiver-document-snapshot remote)
+                             :range '(1 . 4)))
+                  (a (make-quiver--controller
+                      :query source-query
+                      :result (make-quiver-result :definition location
+                                                  :references '((5 . 8)))))
+                  (b (make-quiver--controller
+                      :query target-query
+                      :result (make-quiver-result :definition '(1 . 4)
+                                                  :references '((5 . 8))))))
+             (setf (quiver-query-buffer target-query) remote)
+             (should (quiver--same-binding-p a b))
+             ;; The same offset in a different file is a different definition.
+             (setf (quiver-result-definition (quiver--controller-result a)) '(1 . 4))
+             (should-not (quiver--same-binding-p a b))
+             (setf (quiver-result-definition (quiver--controller-result a)) location
+                   (quiver-query-context target-query) 'unrelated-server)
+             (should-not (quiver--same-binding-p a b))))
+       (with-current-buffer remote
+         (setq-local quiver-mode nil)
+         (set-buffer-modified-p nil))
+       (kill-buffer remote)))))
