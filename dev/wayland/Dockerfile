@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     emacs-pgtk libgtk-3-dev libcairo2-dev \
     weston wayland-utils dbus-daemon fonts-dejavu-core xkb-data \
     xvfb openbox x11-utils x11vnc novnc websockify xdotool scrot \
-    python3 python3-cairo python3-pil \
+    python3 python3-cairo python3-pil python3-xlib \
     && rm -rf /var/lib/apt/lists/*
 RUN emacs -Q --batch --eval "(unless (and (string-prefix-p \"30.1\" emacs-version) (fboundp 'module-load)) (error \"Expected Emacs 30.1 with dynamic modules\"))" \
     && useradd -m -s /bin/bash quiver \
@@ -42,6 +42,28 @@ RUN cd /tmp \
 ENV PATH=/opt/emacs-31.1/bin:$PATH EMACS_INCLUDE=/opt/emacs-31.1/include
 USER quiver
 RUN emacs -Q --batch --eval '(unless (and (equal emacs-version "31.1") (member "PGTK" (split-string system-configuration-features)) (fboundp (quote module-load))) (error "Expected Emacs 31.1 PGTK with dynamic modules"))'
+
+# Additional real compositor implementations using the same Emacs/GTK build.
+# Only the selected Docker target installs its compositor dependencies.
+FROM lab-base AS lab-mutter
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    mutter libgl1-mesa-dri libegl-mesa0 libglx-mesa0 \
+    && rm -rf /var/lib/apt/lists/*
+ENV QUIVER_WAYLAND_COMPOSITOR=mutter
+USER quiver
+
+FROM lab-base AS lab-kwin
+USER root
+# Debian gives kwin_wayland CAP_SYS_NICE=ep for desktop sessions.
+# Remove that unnecessary file capability for the unprivileged nested lab.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    kwin-wayland breeze-cursor-theme libgl1-mesa-dri libegl-mesa0 libcap2-bin \
+    && setcap -r /usr/bin/kwin_wayland \
+    && test -z "$(getcap /usr/bin/kwin_wayland)" \
+    && rm -rf /var/lib/apt/lists/*
+ENV QUIVER_WAYLAND_COMPOSITOR=kwin
+USER quiver
 
 # The unqualified Docker/Compose build remains the fast Debian 30.1 lab.
 FROM lab-base AS lab30

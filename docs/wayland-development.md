@@ -69,8 +69,12 @@ window deletion, buffer replacement, frame rebinding, hide/show, frame
 deletion and independent GTK widget destruction. The installed integration
 uses the same native drawing code, and the graphical test additionally
 checks lazy module loading, the default registry and semantic auto mode.
-Other compositors (GNOME/Mutter, KDE/KWin), ordinary non-fullscreen frame
-resizing, focus transitions and fractional scaling remain to be validated.
+The additional compositor matrix runs the same installed renderer checks
+under standalone Mutter (GNOME's compositor) and KWin (KDE's compositor)
+with Debian's Emacs 30.1 PGTK and one unscaled output. Their results are
+tracked in CI; this is not yet a claim of full GNOME Shell or Plasma
+desktop compatibility. Ordinary non-fullscreen frame resizing, broader
+focus transitions and fractional scaling remain to be validated.
 Child frames and ambiguous GTK widget hierarchies are deliberately rejected.
 No compiler runs automatically during installation or activation.
 
@@ -90,6 +94,42 @@ The Emacs 31.1 image uses the checksum-pinned official GNU release
 built with PGTK and dynamic modules. The default local image remains
 the Debian Emacs 30.1 package.
 
+## Mutter and KWin lab targets
+
+The optional targets install Debian's standalone Mutter and KWin Wayland
+compositors, using their nested X11 output backends. The actual client is
+native Wayland: Xvfb is only the outer capture/input transport, Xwayland is
+not enabled, and Emacs runs with `DISPLAY` unset and `GDK_BACKEND=wayland`.
+Mutter uses Mesa software GL and a 1440x1000 dummy monitor; KWin uses the
+QPainter software compositor with a single 1440x1000 output. Both have an
+isolated D-Bus session and use the same strict fullscreen pixel, input,
+redraw, split and frame lifecycle assertions as Weston.
+
+```sh
+docker build --target lab-mutter -f dev/wayland/Dockerfile -t quiver-wayland:mutter .
+docker run --init --rm -v "$PWD:/checkout:ro" quiver-wayland:mutter smoke
+
+docker build --target lab-kwin -f dev/wayland/Dockerfile -t quiver-wayland:kwin .
+docker run --init --rm -v "$PWD:/checkout:ro" quiver-wayland:kwin smoke
+```
+
+For interactive browser testing, use `desktop` instead of `smoke` and add
+`-p 127.0.0.1:6082:6080` for Mutter or `-p 127.0.0.1:6083:6080` for KWin
+before the image name. Do not expose the local VNC frontend publicly.
+CI records the installed compositor version, verifies a unique mapped
+capture window at the required geometry, and uploads screenshots, startup
+logs and client Wayland protocol traces for Mutter/KWin. The KWin lab
+removes the Debian binary's unnecessary CAP_SYS_NICE file capability at
+image build time so it can run without elevating Docker privileges.
+Pointer tests inject absolute XTEST motion instead of XWarpPointer
+(xdotool's absolute mousemove). Mutter 48.7 forwarded button events
+but not the warp as Wayland pointer motion in the initial CI run.
+The helper verifies the outer pointer position and the existing tests
+require both baseline and overlay clicks to hit the same token.
+Motion, press and release run in separate event-loop turns. These tests are nested-compositor integration checks, not
+hardware-accelerated, GNOME Shell or Plasma session tests. The existing
+Weston Emacs 30/31 and 1x/2x matrix remains unchanged in scope.
+
 ### Startup diagnostics
 
 If the browser cannot connect, inspect the container instead of repeatedly
@@ -100,8 +140,9 @@ docker compose -f dev/wayland/compose.yaml ps -a
 docker compose -f dev/wayland/compose.yaml logs --tail=100 wayland
 ```
 
-A successful startup logs `Native Wayland socket ready`, `Weston outer
-capture window ready` and `noVNC HTTP frontend ready on port 6080`.
+A successful startup logs `Native Wayland socket ready`, the selected
+compositor's `outer capture window ready` and, in desktop mode,
+`noVNC HTTP frontend ready on port 6080`.
 After changing startup scripts, rebuild and recreate the container.
 The existing package-install layer is reused when only startup code changes.
 The first two CI attempts stalled in Weston initialization before the Wayland

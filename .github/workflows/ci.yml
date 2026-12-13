@@ -226,3 +226,33 @@ jobs:
           name: wayland-probe-evidence-${{ matrix.emacs }}
           path: ${{ runner.temp }}/quiver-wayland/
           if-no-files-found: ignore
+
+  wayland-compositors:
+    name: PGTK / ${{ matrix.compositor }} (Emacs 30.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        compositor: [mutter, kwin]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the selected compositor lab
+        run: docker build --target lab-${{ matrix.compositor }} -f dev/wayland/Dockerfile -t quiver-compositor-ci .
+      - name: Verify real native rendering, input and lifecycle
+        run: |
+          mkdir -p "$RUNNER_TEMP/quiver-compositor"
+          chmod 777 "$RUNNER_TEMP/quiver-compositor"
+          docker run --init --rm -e QUIVER_PROBE_OUTPUT=/output \
+            -e QUIVER_WAYLAND_COMPOSITOR=${{ matrix.compositor }} -e QUIVER_WAYLAND_SCALE=1 \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-compositor:/output" \
+            quiver-compositor-ci smoke
+      - name: Save compositor evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: wayland-${{ matrix.compositor }}-evidence
+          path: ${{ runner.temp }}/quiver-compositor/
+          if-no-files-found: ignore

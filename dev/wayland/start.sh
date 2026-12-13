@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # Xvfb is the outer capture/input transport only. Emacs never sees DISPLAY.
 set -euo pipefail
+export QUIVER_WAYLAND_COMPOSITOR=${QUIVER_WAYLAND_COMPOSITOR:-weston}
+compositor=$QUIVER_WAYLAND_COMPOSITOR
+case "$compositor" in
+    weston|mutter|kwin) ;;
+    *) echo 'QUIVER_WAYLAND_COMPOSITOR must be weston, mutter or kwin' >&2; exit 2 ;;
+esac
+# Mutter and KWin need a session bus. Use one isolated bus for the
+# compositor and its Emacs client; preserve Weston's existing startup.
+session=(dbus-run-session --)
+if [[ "$compositor" != weston ]]; then
+    if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
+        exec dbus-run-session -- bash "$0" "$@"
+    fi
+    session=()
+fi
 test -f /checkout/quiver.el
 rsync -rlt --delete \
     --exclude='.git' --exclude='*.elc' --exclude='*.eln' \
@@ -23,6 +38,11 @@ case "$QUIVER_WAYLAND_SCALE" in
     1|2) ;;
     *) echo 'QUIVER_WAYLAND_SCALE must be 1 or 2' >&2; exit 2 ;;
 esac
+# The initial cross-compositor matrix tests a single unscaled output.
+if [[ "$compositor" != weston && "$QUIVER_WAYLAND_SCALE" != 1 ]]; then
+    echo 'Mutter and KWin lab targets currently require scale 1' >&2
+    exit 2
+fi
 physical_width=$((1440 * QUIVER_WAYLAND_SCALE))
 physical_height=$((1000 * QUIVER_WAYLAND_SCALE))
 export DISPLAY=:97 QUIVER_CAPTURE_DISPLAY=:97
@@ -31,7 +51,13 @@ XDG_RUNTIME_DIR=$(mktemp -d /tmp/quiver-wayland.XXXXXX)
 chmod 700 "$XDG_RUNTIME_DIR"
 export WAYLAND_DISPLAY=wayland-quiver
 pids=()
+compositor_log="/tmp/quiver-$compositor.log"
 cleanup() {
+    if [[ -n ${QUIVER_PROBE_OUTPUT:-} && -w $QUIVER_PROBE_OUTPUT ]]; then
+        for log in "$compositor_log" /tmp/quiver-xvfb.log /tmp/quiver-wayland-info.log /tmp/quiver-emacs.log; do
+            if [[ -f "$log" ]]; then cp "$log" "$QUIVER_PROBE_OUTPUT/" || true; fi
+        done
+    fi
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
     for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
     rm -rf "$XDG_RUNTIME_DIR"
@@ -48,29 +74,51 @@ for ((i=0;i<100;i++)); do
 done
 xdpyinfo >/dev/null
 
-# The dedicated outer Xvfb screen has no window manager. Weston's normal
-# X11 output window is created at (0,0) with no border. Avoid its blocking
-# fullscreen map/configure handshake; only the Wayland client below
-# requests fullscreen.
-env -u WAYLAND_DISPLAY weston --backend=x11 --renderer=pixman \
-    --shell=kiosk-shell.so --no-config --idle-time=0 \
-    --width=1440 --height=1000 --scale="$QUIVER_WAYLAND_SCALE" --socket="$WAYLAND_DISPLAY" \
-    --log=/tmp/quiver-weston.log &
-weston_pid=$!
-pids+=("$weston_pid")
+# The dedicated outer Xvfb screen has no window manager. Start only
+# the requested compositor, with its own Wayland socket and no Xwayland.
+# Weston uses its normal screen-sized output (no fullscreen handshake).
+# Mutter uses Mesa software GL; KWin can use its X11 SHM QPainter path.
+case "$compositor" in
+    weston)
+        env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET weston --backend=x11 --renderer=pixman \
+            --shell=kiosk-shell.so --no-config --idle-time=0 \
+            --width=1440 --height=1000 --scale="$QUIVER_WAYLAND_SCALE" --socket="$WAYLAND_DISPLAY" \
+            --log="$compositor_log" &
+        ;;
+    mutter)
+        dpkg-query -W mutter
+        env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET GDK_BACKEND=x11 \
+            LIBGL_ALWAYS_SOFTWARE=1 GSETTINGS_BACKEND=memory \
+            MUTTER_DEBUG_NUM_DUMMY_MONITORS=1 MUTTER_DEBUG_DUMMY_MONITOR_SCALES=1 \
+            MUTTER_DEBUG_DUMMY_MODE_SPECS=1440x1000 \
+            mutter --wayland --nested --no-x11 --wayland-display="$WAYLAND_DISPLAY" \
+            >"$compositor_log" 2>&1 &
+        ;;
+    kwin)
+        dpkg-query -W kwin-wayland
+        env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET KWIN_COMPOSE=Q XCURSOR_THEME=breeze_cursors \
+            kwin_wayland --x11-display "$DISPLAY" --socket "$WAYLAND_DISPLAY" \
+            --width 1440 --height 1000 --scale 1 --output-count 1 \
+            >"$compositor_log" 2>&1 &
+        ;;
+esac
+compositor_pid=$!
+pids+=("$compositor_pid")
 wayland_ready() {
     [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] &&
-        timeout 2s env -u DISPLAY wayland-info >/tmp/quiver-wayland-info.log 2>&1
+        timeout 2s env -u DISPLAY wayland-info >/tmp/quiver-wayland-info.log 2>&1 &&
+        grep -q xdg_wm_base /tmp/quiver-wayland-info.log &&
+        grep -q wl_output /tmp/quiver-wayland-info.log
 }
-deadline=$((SECONDS + 20))
+deadline=$((SECONDS + 45))
 while ((SECONDS < deadline)); do
     if wayland_ready; then break; fi
-    if ! kill -0 "$weston_pid" 2>/dev/null; then cat /tmp/quiver-weston.log; exit 1; fi
+    if ! kill -0 "$compositor_pid" 2>/dev/null; then cat "$compositor_log"; exit 1; fi
     sleep .1
 done
 if ! wayland_ready; then
-    echo "Weston did not expose a usable Wayland display" >&2
-    for log in /tmp/quiver-xvfb.log /tmp/quiver-weston.log /tmp/quiver-wayland-info.log; do
+    echo "$compositor did not expose a usable Wayland display" >&2
+    for log in /tmp/quiver-xvfb.log "$compositor_log" /tmp/quiver-wayland-info.log; do
         if [[ -f "$log" ]]; then
             echo "=== $log ==="
             cat "$log"
@@ -78,40 +126,78 @@ if ! wayland_ready; then
     done
     exit 1
 fi
-echo "Native Wayland socket ready: $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+echo "Native Wayland socket ready: $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ($compositor)"
 
-# Verify the capture/input transport really covers the output.
+# The pixel verifier assumes that the compositor's outer capture window
+# fills the Xvfb output. Require a unique, viewable, borderless root
+# child with the exact expected geometry before starting Emacs. There
+# are no other GUI applications on this dedicated X display yet.
+capture_geometry_matches() {
+    local info=$1
+    grep -Eq 'Absolute upper-left X:[[:space:]]+0$' <<< "$info" &&
+    grep -Eq 'Absolute upper-left Y:[[:space:]]+0$' <<< "$info" &&
+    grep -Eq "Width:[[:space:]]+${physical_width}$" <<< "$info" &&
+    grep -Eq "Height:[[:space:]]+${physical_height}$" <<< "$info" &&
+    grep -Eq 'Border width:[[:space:]]+0$' <<< "$info" &&
+    grep -Eq 'Map State:[[:space:]]+IsViewable$' <<< "$info" &&
+    grep -Eq 'Class:[[:space:]]+InputOutput$' <<< "$info"
+}
+capture_window() {
+    local candidate info
+    local -a matches=()
+    # Preserve the known Weston class lookup. Other compositors need not
+    # expose the same X11 title/class; geometry is checked for every one.
+    while read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        info=$(xwininfo -id "$candidate" 2>/dev/null) || continue
+        if capture_geometry_matches "$info"; then matches+=("$candidate"); fi
+    done < <(
+        if [[ "$compositor" == weston ]]; then
+            xdotool search --onlyvisible --class '^Weston Compositor$' 2>/dev/null || true
+        else
+            xwininfo -root -children | awk '/^[[:space:]]+0x[0-9a-fA-F]+[[:space:]]/ {print $1}'
+        fi
+    )
+    if (( ${#matches[@]} == 1 )); then printf '%s\n' "${matches[0]}"; fi
+}
 outer_window=""
-for ((i=0;i<50;i++)); do
-    outer_window=$(xdotool search --onlyvisible --class '^Weston Compositor$' 2>/dev/null | head -n1 || true)
+for ((i=0;i<100;i++)); do
+    outer_window=$(capture_window)
     if [[ -n "$outer_window" ]]; then break; fi
+    if ! kill -0 "$compositor_pid" 2>/dev/null; then cat "$compositor_log"; exit 1; fi
     sleep .1
 done
 if [[ -z "$outer_window" ]]; then
-    echo "No mapped Weston output window" >&2
+    echo "No unique mapped $compositor output matching the dedicated capture screen" >&2
     xwininfo -root -tree
+    cat "$compositor_log"
     exit 1
 fi
-geometry=$(xwininfo -id "$outer_window")
-printf '%s\n' "$geometry"
-if ! grep -Eq 'Absolute upper-left X:[[:space:]]+0$' <<< "$geometry" ||
-   ! grep -Eq 'Absolute upper-left Y:[[:space:]]+0$' <<< "$geometry" ||
-   ! grep -Eq "Width:[[:space:]]+${physical_width}$" <<< "$geometry" ||
-   ! grep -Eq "Height:[[:space:]]+${physical_height}$" <<< "$geometry"; then
-    echo "Weston output does not match the dedicated capture screen" >&2
-    exit 1
-fi
+xwininfo -id "$outer_window"
 timeout 5s xdotool windowfocus --sync "$outer_window"
-echo "Weston outer capture window ready: $outer_window"
+export QUIVER_CAPTURE_WINDOW="$outer_window"
+echo "$compositor outer capture window ready: $outer_window"
 
 if [[ "$mode" == smoke ]]; then
-    if ! timeout --kill-after=5s 120s env -u DISPLAY GDK_BACKEND=wayland \
-        dbus-run-session -- emacs -Q --fullscreen -L . \
-        -l tests/quiver-pgtk-native-smoke.el; then
-        cat /tmp/quiver-weston.log
-        exit 1
+    # Retain protocol-level evidence for the new compositors, including
+    # pointer enter/motion/button events before the first native draw.
+    # Keep the normal CI log readable; the complete trace is an artifact.
+    trace=()
+    if [[ "$compositor" != weston ]]; then trace=(WAYLAND_DEBUG=client); fi
+    status=0
+    timeout --kill-after=5s 120s env -u DISPLAY GDK_BACKEND=wayland "${trace[@]}" \
+        "${session[@]}" emacs -Q --fullscreen -L . \
+        -l tests/quiver-pgtk-native-smoke.el >/tmp/quiver-emacs.log 2>&1 || status=$?
+    grep -vE '^\[[[:space:]0-9.]+\]' /tmp/quiver-emacs.log || true
+    if (( status != 0 )); then
+        cat "$compositor_log"
+        if [[ "$compositor" != weston ]]; then
+            echo '=== Wayland pointer and keyboard focus events ==='
+            grep -E 'wl_pointer[@#][0-9]+\.(enter|leave|motion|button)|wl_keyboard[@#][0-9]+\.(enter|leave)' \
+                /tmp/quiver-emacs.log | tail -n 60 || true
+        fi
     fi
-    exit 0
+    exit "$status"
 fi
 
 # The passwordless VNC socket is confined to the container; only its
@@ -148,7 +234,7 @@ echo "VNC RFB handshake ready on 127.0.0.1:5900"
 websockify --web=/usr/share/novnc 0.0.0.0:6080 127.0.0.1:5900 &
 web_pid=$!
 pids+=("$web_pid")
-env -u DISPLAY GDK_BACKEND=wayland dbus-run-session -- \
+env -u DISPLAY GDK_BACKEND=wayland "${session[@]}" \
     emacs -Q --fullscreen -L . \
     -l examples/quiver-mock.el --eval '(quiver-semantic-demo)' \
     >/tmp/quiver-emacs.log 2>&1 &
@@ -160,17 +246,17 @@ for ((i=0;i<100;i++)); do
         echo "noVNC HTTP frontend ready on port 6080"
         break
     fi
-    if ! kill -0 "$web_pid" "$weston_pid" "$emacs_pid" "$vnc_pid" 2>/dev/null; then
-        cat /tmp/quiver-weston.log /tmp/quiver-emacs.log /tmp/quiver-vnc.log
+    if ! kill -0 "$web_pid" "$compositor_pid" "$emacs_pid" "$vnc_pid" 2>/dev/null; then
+        cat "$compositor_log" /tmp/quiver-emacs.log /tmp/quiver-vnc.log
         exit 1
     fi
     sleep .1
 done
 python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:6080/vnc.html", timeout=2).close()'
-if wait -n "$web_pid" "$weston_pid" "$emacs_pid" "$vnc_pid"; then
+if wait -n "$web_pid" "$compositor_pid" "$emacs_pid" "$vnc_pid"; then
     echo "A graphical lab process exited" >&2
 else
     echo "A graphical lab process failed" >&2
 fi
-cat /tmp/quiver-weston.log /tmp/quiver-emacs.log /tmp/quiver-vnc.log
+cat "$compositor_log" /tmp/quiver-emacs.log /tmp/quiver-vnc.log
 exit 1

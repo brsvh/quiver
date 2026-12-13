@@ -17,6 +17,8 @@
 (defvar quiver-pgtk-test-scroll-start nil)
 (defvar quiver-pgtk-test-scale
   (string-to-number (or (getenv "QUIVER_WAYLAND_SCALE") "1")))
+(defvar quiver-pgtk-test-compositor
+  (or (getenv "QUIVER_WAYLAND_COMPOSITOR") "weston"))
 (defvar quiver-pgtk-test-second-frame nil)
 (defvar quiver-pgtk-test-second-window nil)
 (defvar quiver-pgtk-test-native-frame nil)
@@ -39,7 +41,7 @@
                         (expand-file-name (concat name ".png") quiver-pgtk-test-output)))
 
 (defun quiver-pgtk-test-geometry ()
-  ;; In the Weston kiosk lab the sole fullscreen toplevel is at output
+  ;; In the nested single-output lab the fullscreen toplevel is at output
   ;; origin (0,0). Assert that geometry instead of assuming screen-global
   ;; Wayland coordinates exist in the production module.
   (quiver--pgtk-load quiver-pgtk-test-frame quiver--directory)
@@ -60,7 +62,7 @@
                            (= (plist-get info :top-width) 1440)
                            (= (plist-get info :top-height) 1000)
                            rect)
-                (error "Expected fullscreen kiosk frame at requested scale: %S" info))
+                (error "Expected fullscreen frame at requested scale: %S" info))
               (setq quiver-pgtk-test-click
                     (mapcar (lambda (p) (* p quiver-pgtk-test-scale))
                             (list (+ (plist-get info :origin-x) (car edges) (floor (+ (car rect) 2)))
@@ -69,18 +71,40 @@
           (quiver--free-range range)))
     (quiver-pgtk-clear)))
 
-(defun quiver-pgtk-test-click-target ()
+(defun quiver-pgtk-test-move-pointer (x y)
+  ;; xdotool mousemove uses XWarpPointer, which the nested Mutter backend
+  ;; did not forward as Wayland motion. Use XTEST, like the button events.
+  (quiver-pgtk-test-run "python3" "tests/quiver-pgtk-pointer.py"
+                         (number-to-string x) (number-to-string y)))
+
+(defun quiver-pgtk-test-click-target (next-stage)
+  ;; Moving and pressing in one X request burst can race a nested
+  ;; compositor's Wayland pointer focus update. Give the compositor and
+  ;; Emacs separate event-loop turns before sending the physical button.
   (with-current-buffer quiver-pgtk-test-buffer (goto-char (point-min)))
-  (apply #'quiver-pgtk-test-run "xdotool" "mousemove"
-         (append (mapcar #'number-to-string quiver-pgtk-test-click) '("click" "1"))))
+  (when-let* ((capture (getenv "QUIVER_CAPTURE_WINDOW")))
+    (quiver-pgtk-test-run "xdotool" "windowfocus" "--sync" capture))
+  (apply #'quiver-pgtk-test-move-pointer quiver-pgtk-test-click)
+  (run-at-time 0.35 nil #'quiver-pgtk-test-step
+               (list 'pointer-click next-stage)))
+
+(defun quiver-pgtk-test-input-diagnostics (stage)
+  (quiver-pgtk-test-log
+   "%s: expected target=%S physical=%S point=%S focus=%S pointer=%S last-input=%S"
+   stage quiver-pgtk-test-target quiver-pgtk-test-click
+   (with-current-buffer quiver-pgtk-test-buffer (point))
+   (frame-focus-state quiver-pgtk-test-frame) (mouse-pixel-position)
+   last-input-event)
+  (quiver-pgtk-test-log "Outer pointer: %s"
+                        (quiver-pgtk-test-run "xdotool" "getmouselocation"))
+  (quiver-pgtk-test-shot (format "%s" stage)))
 
 (defun quiver-pgtk-test-park-pointer ()
-  ;; The outer X capture includes Weston's software cursor. Keep it at
+  ;; The outer X capture can include the compositor's software cursor. Keep it at
   ;; the same position, away from the fixture and arrow, in all three
   ;; screenshots so mouse movement cannot masquerade as paint damage.
-  (quiver-pgtk-test-run "xdotool" "mousemove"
-                         (number-to-string (* 1300 quiver-pgtk-test-scale))
-                         (number-to-string (* 900 quiver-pgtk-test-scale))))
+  (quiver-pgtk-test-move-pointer (* 1300 quiver-pgtk-test-scale)
+                                 (* 900 quiver-pgtk-test-scale)))
 
 (defun quiver-pgtk-test-hit-p ()
   (and (eq (selected-frame) quiver-pgtk-test-frame)
@@ -134,6 +158,9 @@
                       (not (getenv "DISPLAY"))
                       (getenv "WAYLAND_DISPLAY"))
            (error "Not a native Wayland PGTK process"))
+         (quiver-pgtk-test-log "Testing native Wayland on %s, Emacs %s, scale %d"
+                               quiver-pgtk-test-compositor emacs-version
+                               quiver-pgtk-test-scale)
          (unless (and (eq (quiver--renderer-for-system 'pgtk) quiver--pgtk-renderer)
                       (not (featurep 'quiver-pgtk-native)))
            (error "Expected installed PGTK registry and lazy module loading"))
@@ -180,10 +207,21 @@
          (unless (eq (window-buffer (selected-window)) quiver-pgtk-test-buffer)
            (error "Fixture window is not displaying the test buffer"))
          (quiver-pgtk-test-geometry)
-         (quiver-pgtk-test-click-target)
-         (run-at-time 0.5 nil #'quiver-pgtk-test-step 'draw))
+         (quiver-pgtk-test-click-target 'draw))
+        (`(pointer-click ,next-stage)
+         (quiver-pgtk-test-log "Pointer before click: %S focus=%S expected=%S"
+                               (mouse-pixel-position)
+                               (frame-focus-state quiver-pgtk-test-frame)
+                               quiver-pgtk-test-click)
+         (quiver-pgtk-test-run "xdotool" "mousedown" "1")
+         (run-at-time 0.12 nil #'quiver-pgtk-test-step
+                      (list 'pointer-release next-stage)))
+        (`(pointer-release ,next-stage)
+         (quiver-pgtk-test-run "xdotool" "mouseup" "1")
+         (run-at-time 0.5 nil #'quiver-pgtk-test-step next-stage))
         ('draw
          (unless (quiver-pgtk-test-hit-p)
+           (quiver-pgtk-test-input-diagnostics 'baseline-miss)
            (error "Baseline physical click missed; cannot validate passthrough"))
          (with-current-buffer quiver-pgtk-test-buffer (goto-char (point-min)))
          (quiver-pgtk-test-park-pointer)
@@ -224,10 +262,10 @@
                     quiver-pgtk-test-paints)
            (error "Overlay not reapplied on GTK redraw"))
          (quiver-pgtk-test-shot "overlay")
-         (quiver-pgtk-test-click-target)
-         (run-at-time 0.5 nil #'quiver-pgtk-test-step 'hide))
+         (quiver-pgtk-test-click-target 'hide))
         ('hide
          (unless (quiver-pgtk-test-hit-p)
+           (quiver-pgtk-test-input-diagnostics 'overlay-miss)
            (error "Overlay interfered with physical pointer input"))
          (quiver-pgtk-test-log "Physical click passed through native Wayland arrow")
          (quiver-pgtk-test-park-pointer)
@@ -434,8 +472,8 @@
         ('semantic-cleared
          (quiver-pgtk-test-assert-cleared)
          (quiver-pgtk-test-log "Installed auto semantic renderer and mode cleanup passed")
-         (quiver-pgtk-test-log "Native Wayland PGTK integration passed (Emacs %s, scale %d)"
-                               emacs-version quiver-pgtk-test-scale)
+         (quiver-pgtk-test-log "Native Wayland PGTK integration passed (%s, Emacs %s, scale %d)"
+                               quiver-pgtk-test-compositor emacs-version quiver-pgtk-test-scale)
          (kill-emacs 0)))
     (error
      (quiver-pgtk-test-log "Wayland probe failed: %S" err)
