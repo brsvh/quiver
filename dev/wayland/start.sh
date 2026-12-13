@@ -66,7 +66,7 @@ pids=()
 compositor_log="/tmp/quiver-$compositor.log"
 cleanup() {
     if [[ -n ${QUIVER_PROBE_OUTPUT:-} && -w $QUIVER_PROBE_OUTPUT ]]; then
-        for log in "$compositor_log" /tmp/quiver-xvfb.log /tmp/quiver-wayland-info.log /tmp/quiver-emacs.log; do
+        for log in "$compositor_log" /tmp/quiver-xvfb.log /tmp/quiver-wayland-info.log /tmp/quiver-emacs.log /tmp/quiver-span-emacs.log; do
             if [[ -f "$log" ]]; then cp "$log" "$QUIVER_PROBE_OUTPUT/" || true; fi
         done
         if [[ "$compositor" == kwin && "$QUIVER_WAYLAND_SCALE" == 1.5 &&
@@ -237,20 +237,32 @@ if [[ "$mode" == smoke || "$mode" == mixed ]]; then
     # Keep the normal CI log readable; the complete trace is an artifact.
     trace=()
     if [[ "$compositor" != weston ]]; then trace=(WAYLAND_DEBUG=client); fi
-    status=0
-    timeout --kill-after=5s 120s env -u DISPLAY GDK_BACKEND=wayland "${trace[@]}" \
-        "${session[@]}" emacs -Q --fullscreen -L . \
-        -l "$test_file" >/tmp/quiver-emacs.log 2>&1 || status=$?
-    grep -vE '^\[[[:space:]0-9.]+\]' /tmp/quiver-emacs.log || true
-    if (( status != 0 )); then
-        cat "$compositor_log"
-        if [[ "$compositor" != weston ]]; then
-            echo '=== Wayland pointer and keyboard focus events ==='
-            grep -E 'wl_pointer[@#][0-9]+\.(enter|leave|motion|button)|wl_keyboard[@#][0-9]+\.(enter|leave)' \
-                /tmp/quiver-emacs.log | tail -n 60 || true
+    run_probe() {
+        local file=$1 log=$2 status=0
+        timeout --kill-after=5s 120s env -u DISPLAY GDK_BACKEND=wayland "${trace[@]}" \
+            "${session[@]}" emacs -Q --fullscreen -L . \
+            -l "$file" >"$log" 2>&1 || status=$?
+        grep -vE '^\[[[:space:]0-9.]+\]' "$log" || true
+        if (( status != 0 )); then
+            cat "$compositor_log"
+            if [[ "$compositor" != weston ]]; then
+                echo '=== Wayland pointer and keyboard focus events ==='
+                grep -E 'wl_pointer[@#][0-9]+\.(enter|leave|motion|button)|wl_keyboard[@#][0-9]+\.(enter|leave)' \
+                    "$log" | tail -n 60 || true
+            fi
         fi
+        return "$status"
+    }
+    if [[ "$mode" == smoke ]]; then
+        # Run new native spanning regressions first, in their own Emacs
+        # process. Preserve the original complete integration afterwards.
+        span_output="${QUIVER_PROBE_OUTPUT:-$(mktemp -d)}/spanning"
+        mkdir -p "$span_output"
+        QUIVER_PROBE_OUTPUT="$span_output" run_probe \
+            tests/quiver-pgtk-span-smoke.el /tmp/quiver-span-emacs.log
     fi
-    exit "$status"
+    run_probe "$test_file" /tmp/quiver-emacs.log
+    exit 0
 fi
 
 # The passwordless VNC socket is confined to the container; only its
