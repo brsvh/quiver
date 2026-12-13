@@ -116,7 +116,7 @@
   "Publish controller and actual worker state for the installed-path test."
   (when (and (featurep 'quiver-mode) (buffer-live-p quiver-win32-buffer))
     (with-current-buffer quiver-win32-buffer
-      (let* ((state quiver--active)
+      (let* ((state (quiver--controller-for-window))
              (info (and (featurep 'quiver-win32) (quiver-win32--inspect)))
              (status
               (json-serialize

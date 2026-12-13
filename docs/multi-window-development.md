@@ -1,0 +1,57 @@
+# Multi-window arrows (0.5.0 development)
+
+## Scope
+
+Independent semantic annotations in ordinary Emacs windows, including
+two splits displaying the same buffer at different points. Each window
+owns its query, accepted binding, highlights, geometry and eventual
+native resources. A query is still restricted to its own document;
+cross-file arrows and arrows spanning two window clips are not part of
+this milestone. No changes to provider interfaces are needed.
+
+The initial target policy remains the selected ordinary window. Introduce
+simultaneous visible-window activation only after native lifetime
+isolation is verified. Keep the existing selected-window default; make
+multi-window annotation opt-in. Point activation can use each window's
+own point without selecting it. Hover remains selected-window-only in
+the first implementation, and the combined mode follows point in
+other eligible windows.
+
+## Work sequence
+
+1. **Window-scoped semantic controllers.** Replace the global active
+   controller with an identity-checked window registry. Reconcile
+   target snapshots, independently cancel retired requests, preserve
+   window-specific highlights, and keep document caching shared.
+   Test two actual Emacs splits with a private expanded target policy,
+   including late delivery, independent edits and buffer disable.
+   The public behavior and native singleton remain unchanged.
+2. **Window-scoped drawing sessions.** Give each session explicit
+   ownership of its geometry, markers, timers and status callbacks.
+   Provide targeted teardown and preserve the existing manual API's
+   replacement semantics. Add a compatibility path for singleton
+   backends while migrating them; never clear another session's surface.
+3. **Independent native resources.** Extend native contracts to own
+   opaque surface handles rather than mutable process-global drawing
+   state, or a frame-level batch with an independently clipped entry
+   for each window. Choose the representation per backend only after
+   inspecting its ownership model. Keep pixel clipping, no activation,
+   DPI tracking, input and compositing guarantees. Migrate NS, X11
+   (binary and alpha), PGTK and Win32 with real GUI coverage.
+4. **Enable multi-window policy.** Expose an opt-in window scope for
+   visible managed splits in the focused frame. Preserve selected-only
+   behavior by default. Each window uses its own point and semantic
+   controller, reuses shared document results and owns its native
+   recovery state. Define focus, minibuffer, hover, manual drawing and
+   frame-deletion behavior explicitly. Bound per-window work and avoid
+   idle provider requests for unchanged bindings.
+5. **Validate and release.** Test two and three splits, same/different
+   buffers, independent scrolling/resizing, closing/replacing splits,
+   editing, focus and worker failure. Native GUI tests must show
+   simultaneous arrows without spill across clips; a failed backend
+   may fall back only in the affected window. Run the existing complete
+   CI matrix, then prepare 0.5.0 metadata.
+
+Multiple simultaneously focused top-level frames are a separate
+extension. The first target is multiple ordinary windows in one
+focused frame, not an uncontrolled expansion to every open frame.

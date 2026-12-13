@@ -119,8 +119,11 @@ can use it to identify a connection or a semantic revision.")
   query timer cancel completed result overlays renderer render-error started-at
   native-ready retry-timer retry-delay)
 
-;; One active semantic query/overlay across windows, matching renderer limits.
-(defvar quiver--active nil)
+;; Each controller owns the query, timers, highlights and eventual native
+;; session of one window.  The target policy still admits only the selected
+;; window until the native renderer lifecycle supports simultaneous surfaces.
+(defvar quiver--controllers nil
+  "Alist of live window identities and their semantic controllers.")
 (defvar quiver--managed-buffers nil)
 (defvar quiver--observe-timer nil)
 (defvar quiver--hover-timer nil)
@@ -201,12 +204,17 @@ are interpreted by Emacs's own hit tester, not manual arithmetic."
         (error nil)))))
 
 (defun quiver--input-target (window)
-  "Return (ACTIVATION . POSITION) for the current ordinary WINDOW.
+  "Return (ACTIVATION . POSITION) for the given ordinary WINDOW.
 Mouse coordinates are sampled again when validating an async response.
 This never moves point, selects a window, or installs mouse bindings."
   (cond
    ((not (quiver--hover-enabled-p window))
     (cons 'point (window-point window)))
+   ;; Pointer ownership remains selected-window-only.  Do not mutate
+   ;; shared hover state while examining another window's editing point.
+   ((not (eq window (selected-window)))
+    (when (eq quiver-activation 'both)
+      (cons 'point (window-point window))))
    ;; Do not compete with mouse drags or another package's tracking loop.
    (track-mouse nil)
    (t
@@ -254,10 +262,29 @@ This never moves point, selects a window, or installs mouse bindings."
     (quiver--hover-reset-input))
   (quiver--observe))
 
-(defun quiver--snapshot ()
-  "Capture the current eligible window, document and activation state."
+(defun quiver--annotation-windows ()
+  "Return windows eligible under the current semantic target policy.
+Keep the selected-window policy until native sessions can coexist."
   (let ((window (selected-window)))
     (when (quiver--semantic-window-p window)
+      (list window))))
+
+(defun quiver--controller-for-window (&optional window)
+  "Return WINDOW's controller, defaulting to the selected window."
+  (cdr (assq (or window (selected-window)) quiver--controllers)))
+
+(defun quiver--controller-owned-p (state)
+  "Whether STATE still owns its original window's registry entry."
+  (and state
+       (eq state (quiver--controller-for-window
+                  (quiver-query-window (quiver--controller-query state))))))
+
+(defun quiver--snapshot (&optional window)
+  "Capture WINDOW's eligible document and activation state.
+Default to the selected window; never select a window to inspect it."
+  (let ((window (or window (selected-window))))
+    (when (and (window-live-p window)
+               (memq window (quiver--annotation-windows)))
       (with-current-buffer (window-buffer window)
         (when (and quiver-mode (functionp quiver-provider-function))
           (condition-case err
@@ -382,26 +409,46 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
           (when (quiver--result-contains-p normalized (quiver-query-position query))
             normalized))))))
 
-(defun quiver--dispose ()
-  "Cancel the active query and remove only annotations owned by this mode."
-  (when-let* ((state quiver--active))
-    ;; Invalidate first, since cancellation itself may invoke the callback.
-    (setq quiver--active nil)
-    (when (timerp (quiver--controller-timer state))
-      (cancel-timer (quiver--controller-timer state)))
-    (quiver--cancel-native-retry state)
-    (when-let* ((cancel (quiver--controller-cancel state)))
-      (ignore-errors (funcall cancel)))
-    (mapc #'delete-overlay (quiver--controller-overlays state))
-    (when (and (quiver--controller-renderer state)
-               (eq (quiver--controller-renderer state) quiver--session))
-      (quiver-clear))))
+(defun quiver--release-controller (state)
+  "Release STATE's resources after its ownership has been invalidated."
+  (when (timerp (quiver--controller-timer state))
+    (cancel-timer (quiver--controller-timer state)))
+  (setf (quiver--controller-timer state) nil)
+  (quiver--cancel-native-retry state)
+  (when-let* ((cancel (quiver--controller-cancel state)))
+    (setf (quiver--controller-cancel state) nil)
+    (ignore-errors (funcall cancel)))
+  (mapc #'delete-overlay (quiver--controller-overlays state))
+  (setf (quiver--controller-overlays state) nil)
+  (when (and (quiver--controller-renderer state)
+             (eq (quiver--controller-renderer state) quiver--session))
+    (quiver-clear))
+  (setf (quiver--controller-renderer state) nil
+        (quiver--controller-native-ready state) nil))
+
+(defun quiver--dispose-matching (predicate)
+  "Retire controllers matching PREDICATE before running any cancellation.
+A provider may deliver synchronously during cancellation; none of the
+retired controllers may regain ownership or clear a replacement."
+  (let (retired retained)
+    (dolist (entry quiver--controllers)
+      (if (funcall predicate (cdr entry))
+          (push (cdr entry) retired)
+        (push entry retained)))
+    (setq quiver--controllers (nreverse retained))
+    (dolist (state retired)
+      (quiver--release-controller state))))
+
+(defun quiver--dispose (&optional state)
+  "Dispose STATE if still owned, or all controllers when STATE is nil."
+  (quiver--dispose-matching
+   (lambda (candidate) (or (null state) (eq state candidate)))))
 
 (defun quiver--current-p (state)
-  "Return non-nil if controller STATE still owns the current query."
-  (and (eq state quiver--active)
-       (let ((query (quiver--controller-query state))
-             (now (quiver--snapshot)))
+  "Return non-nil if STATE still owns its window's current query."
+  (and (quiver--controller-owned-p state)
+       (let* ((query (quiver--controller-query state))
+              (now (quiver--snapshot (quiver-query-window query))))
          (and (quiver--same-context-p query now)
               (= (quiver-query-position query) (quiver-query-position now))))))
 
@@ -435,11 +482,12 @@ Do not duplicate existing highlights on repeated failures."
           (setf (quiver--controller-overlays state) nil))))))
 
 (defun quiver--binding-current-p (state)
-  "Whether STATE's accepted result still describes the selected binding.
+  "Whether STATE's accepted result still describes its window's binding.
 Movement between occurrences of that binding does not invalidate recovery."
-  (and (eq state quiver--active)
-       (let ((now (quiver--snapshot)))
-         (and (quiver--same-context-p (quiver--controller-query state) now)
+  (and (quiver--controller-owned-p state)
+       (let* ((query (quiver--controller-query state))
+              (now (quiver--snapshot (quiver-query-window query))))
+         (and (quiver--same-context-p query now)
               (quiver--result-contains-p (quiver--controller-result state)
                                          (quiver-query-position now))))))
 
@@ -450,6 +498,8 @@ do not start a recovery timer."
   (let* ((query (quiver--controller-query state))
          (window (quiver-query-window query)))
     (and (window-live-p window)
+         ;; Native backends still own a single active surface.
+         (eq window (selected-window))
          (with-current-buffer (quiver-query-buffer query)
            (and (eq quiver-backend 'auto)
                 (let ((frame (window-frame window)))
@@ -465,7 +515,7 @@ do not start a recovery timer."
 
 (defun quiver--schedule-native-retry (state)
   "Retry STATE with bounded exponential backoff and no provider request."
-  (when (and (eq state quiver--active)
+  (when (and (quiver--controller-owned-p state)
              (not quiver--session)
              (quiver--native-retryable-p state)
              (not (timerp (quiver--controller-retry-timer state))))
@@ -477,13 +527,13 @@ do not start a recovery timer."
 (defun quiver--native-status (state session err)
   "Receive native SESSION's update result for its owning controller STATE.
 A retired controller or session must never clear a newer surface."
-  (when (and (eq state quiver--active)
+  (when (and (quiver--controller-owned-p state)
              (eq session quiver--session)
              (eq session (quiver--controller-renderer state))
              ;; A successful steady-state repaint needs no semantic snapshot.
              (or err (not (quiver--controller-native-ready state))))
     (if (not (quiver--binding-current-p state))
-        (quiver--dispose)
+        (quiver--dispose state)
       (if err
           (progn
             (setf (quiver--controller-renderer state) nil
@@ -506,7 +556,8 @@ A retired controller or session must never clear a newer surface."
          (definition (quiver-result-definition result))
          (references (quiver-result-references result)))
     (with-current-buffer (quiver-query-buffer query)
-      (when (and (eq quiver-backend 'auto) definition references)
+      (when (and (eq (quiver-query-window query) (selected-window))
+                 (eq quiver-backend 'auto) definition references)
         (condition-case err
             (let ((session (quiver-draw (quiver-query-window query)
                                         definition references)))
@@ -549,7 +600,7 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
             (setf (quiver--controller-result state) result)
             (unless cached (quiver--cache-store query result))
             (quiver--annotate state result))
-        (error (quiver--dispose)
+        (error (quiver--dispose state)
                (message "Quiver provider result: %s" (error-message-string err)))))))
 
 (defun quiver--request (state)
@@ -566,11 +617,11 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
           (let ((cancel (with-current-buffer (quiver-query-buffer query)
                           (funcall provider query (lambda (result) (quiver--deliver state result))))))
             (when (and (functionp cancel) (not (quiver--controller-completed state)))
-              (if (eq state quiver--active)
+              (if (quiver--controller-owned-p state)
                   (setf (quiver--controller-cancel state) cancel)
                 (ignore-errors (funcall cancel)))))
         (error
-         (when (eq state quiver--active) (quiver--dispose))
+         (quiver--dispose state)
          (message "Quiver provider: %s" (error-message-string err)))))))
 
 (defun quiver--schedule-request (state)
@@ -579,24 +630,46 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
       (run-at-time (max 0 quiver-hover-delay) nil #'quiver--request state)
     (run-with-idle-timer (max 0 quiver-idle-delay) nil #'quiver--request state)))
 
+(defun quiver--controller-matches-query-p (state query)
+  "Whether STATE's accepted binding or pending query can serve QUERY."
+  (let ((old (quiver--controller-query state)))
+    (and (quiver--same-context-p query old)
+         (or (= (quiver-query-position query) (quiver-query-position old))
+             (quiver--result-contains-p (quiver--controller-result state)
+                                        (quiver-query-position query))))))
+
+(defun quiver--start-controller (query)
+  "Register and debounce QUERY without replacing another window's state."
+  (let* ((window (quiver-query-window query))
+         (next (make-quiver--controller :query query)))
+    (unless (quiver--controller-for-window window)
+      (push (cons window next) quiver--controllers)
+      (if-let* ((cached (quiver--cache-lookup query)))
+          (quiver--deliver next cached t)
+        (with-current-buffer (quiver-query-buffer query)
+          (setf (quiver--controller-timer next)
+                (quiver--schedule-request next)))))))
+
 (defun quiver--observe (&rest _)
-  "Debounce changed semantic contexts; leave geometry updates to the renderer."
+  "Reconcile eligible window queries; leave geometry to the renderer."
   (quiver--hover-sync)
-  (let* ((query (quiver--snapshot))
-         (state quiver--active)
-         (old (and state (quiver--controller-query state))))
-    (unless (and (quiver--same-context-p query old)
-                 (or (= (quiver-query-position query) (quiver-query-position old))
-                     (quiver--result-contains-p (quiver--controller-result state)
-                                                        (quiver-query-position query))))
-      (quiver--dispose)
-      (when query
-        (let ((next (make-quiver--controller :query query)))
-          (setq quiver--active next)
-          (if-let* ((cached (quiver--cache-lookup query)))
-              (quiver--deliver next cached t)
-            (setf (quiver--controller-timer next)
-                  (quiver--schedule-request next))))))))
+  (let ((queries (delq nil
+                       (mapcar (lambda (window)
+                                 (when-let* ((query (quiver--snapshot window)))
+                                   (cons window query)))
+                               (quiver--annotation-windows)))))
+    ;; Retire obsolete owners together before installing any replacements.
+    (quiver--dispose-matching
+     (lambda (state)
+       (let ((query (cdr (assq (quiver-query-window
+                               (quiver--controller-query state)) queries))))
+         (not (quiver--controller-matches-query-p state query)))))
+    (dolist (entry queries)
+      (unless (quiver--controller-for-window (car entry))
+        ;; Cancellation may have invoked a provider callback or changed
+        ;; window state.  Revalidate before installing a replacement.
+        (when-let* ((query (quiver--snapshot (car entry))))
+          (quiver--start-controller query))))))
 
 (defun quiver--schedule-observe (&rest _)
   "Observe window changes outside redisplay hooks."
@@ -611,13 +684,12 @@ When CACHED is non-nil, reuse a previously accepted semantic result."
     (quiver--observe)))
 
 (defun quiver--semantic-frame-deleted (frame)
-  "Retire an active query before its FRAME disappears.
-The delete hook runs before the frame is gone, so observe again later."
-  (when-let* ((state quiver--active))
-    (let ((window (quiver-query-window (quiver--controller-query state))))
-      (when (or (not (window-live-p window))
-                (eq frame (window-frame window)))
-        (quiver--dispose))))
+  "Retire all controllers belonging to FRAME before it disappears."
+  (quiver--dispose-matching
+   (lambda (state)
+     (let ((window (quiver-query-window (quiver--controller-query state))))
+       (or (not (window-live-p window))
+           (eq frame (window-frame window))))))
   (quiver--schedule-observe))
 
 (defun quiver--file-saved ()
@@ -631,10 +703,10 @@ The delete hook runs before the frame is gone, so observe again later."
   (quiver--cache-clear)
   (when buffer-file-name
     (cl-incf quiver--workspace-generation))
-  (when (and quiver--active
-             (eq (current-buffer) (quiver-query-buffer
-                                  (quiver--controller-query quiver--active))))
-    (quiver--dispose))
+  (let ((buffer (current-buffer)))
+    (quiver--dispose-matching
+     (lambda (state)
+       (eq buffer (quiver-query-buffer (quiver--controller-query state))))))
   (quiver--schedule-observe))
 
 (defun quiver--unregister ()
@@ -644,10 +716,10 @@ The delete hook runs before the frame is gone, so observe again later."
   (remove-hook 'kill-buffer-hook #'quiver--unregister t)
   (remove-hook 'change-major-mode-hook #'quiver--unregister t)
   (setq quiver--managed-buffers (delq (current-buffer) quiver--managed-buffers))
-  (when (and quiver--active
-             (eq (current-buffer) (quiver-query-buffer
-                                  (quiver--controller-query quiver--active))))
-    (quiver--dispose))
+  (let ((buffer (current-buffer)))
+    (quiver--dispose-matching
+     (lambda (state)
+       (eq buffer (quiver-query-buffer (quiver--controller-query state))))))
   (if quiver--managed-buffers
       (quiver--schedule-observe)
     (remove-hook 'post-command-hook #'quiver--post-command)
@@ -711,7 +783,7 @@ The delete hook runs before the frame is gone, so observe again later."
 (defun quiver-mode-diagnostics ()
   "Report the selected binding and automatic backend status."
   (interactive)
-  (let* ((state quiver--active)
+  (let* ((state (quiver--controller-for-window))
          (info (if (not state)
                    "Quiver: no active semantic query"
                  (format "Quiver: %s | result: %S | native error: %S"
