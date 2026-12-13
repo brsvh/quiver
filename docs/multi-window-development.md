@@ -110,3 +110,19 @@ suite additionally exercises simultaneous splits with pixel, physical
 input, independent style, scroll and targeted-clear checks. Rebuild the
 PGTK module and restart Emacs for the new private ABI. Public semantic
 activation remains selected-window-only until the policy migration.
+
+### macOS NS backend migration
+
+Each drawing now owns a weak EmacsView reference, an independent clipped
+CoreAnimation layer tree and its numeric path cache. The module exposes
+opaque ARC-owned handles; explicit teardown removes only that handle's
+layer tree, and abandoned layers are removed on the AppKit main queue.
+The geometry watcher checks attachment, backing scale and native bounds.
+The headless native test uses the production layer update code to verify
+sibling ownership, clipping geometry, deduplication, independent style
+changes, scale and layer replacement, weak references and teardown.
+The batch module test exercises the real opaque handle ABI. The existing
+macOS CI uses headless Emacs; the new `make ns-gui-smoke` is an interactive
+real-NS test and must be run on a graphical Mac to verify actual pixels and
+input. No claim of automated graphical validation is made. Rebuild and
+restart Emacs for the new private ABI.

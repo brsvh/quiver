@@ -1,5 +1,5 @@
 EMACS ?= emacs
-.PHONY: all test byte-compile package-smoke package-lint melpa-smoke lsp-mode-test native-smoke x11-smoke x11-native-smoke x11-alpha-helper x11-alpha-smoke x11-multi-smoke svg-probe demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
+.PHONY: all test byte-compile package-smoke package-lint melpa-smoke lsp-mode-test native-smoke ns-gui-smoke x11-smoke x11-native-smoke x11-alpha-helper x11-alpha-smoke x11-multi-smoke svg-probe demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
 all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
@@ -24,9 +24,14 @@ melpa-smoke:
 lsp-mode-test:
 	"$(EMACS)" -Q --batch --eval '(progn (require (quote package)) (package-initialize))' -L . -l tests/quiver-lsp-mode-integration-test.el -f ert-run-tests-batch-and-exit
 
-# Check the native ABI and registered functions without requiring a GUI.
-native-smoke: all
-	"$(EMACS)" -Q --batch -L . --eval '(progn (require (quote cl-lib)) (module-load (expand-file-name (concat "quiver-native" module-file-suffix))) (unless (and (featurep (quote quiver-native)) (cl-every (function fboundp) (quote (quiver-native-bind quiver-native-update quiver-native-hide quiver-native-clear quiver-native-inspect)))) (error "Native module registration failed")))'
+# Real CoreAnimation ownership in a headless native executable, then module ABI.
+native-smoke:
+	QUIVER_NS_LAYER_TEST=1 $(MAKE) all
+	"$(EMACS)" -Q --batch -L . -l tests/quiver-ns-native-test.el -f ert-run-tests-batch-and-exit
+
+# Run in a real graphical NS Emacs; advance the visual test with M-x.
+ns-gui-smoke: all
+	"$(EMACS)" -Q -L . -l tests/quiver-ns-gui-smoke.el
 
 # Must run in a graphical X11 Emacs (e.g. bash dev/x11/run-gui.sh make x11-smoke).
 x11-smoke:

@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Experimental, reusable single-window overlay for GNU Emacs's macOS NS port.
+ * Independent, clipped overlays for GNU Emacs's macOS NS port.
  * No private Emacs symbols or raster rendering dependencies.
  */
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dispatch/dispatch.h>
 #include <emacs-module.h>
 #include <math.h>
 #include <stdbool.h>
@@ -12,13 +13,26 @@
 
 int plugin_is_GPL_compatible;
 
-/* Only touched on the AppKit main thread.  Never retain an Emacs view. */
-static __weak NSView *active_view;
-static CALayer *active_overlay;
-/* Cache only plain numeric inputs; never retain a native view or parent. */
-static ptrdiff_t last_n = -1;
-static double last_curves[100][8], last_style[5];
-static bool last_flip_y;
+/* Each Lisp handle owns exactly one surface. Keep only a weak
+ * reference to the Emacs view; ARC manages the private layer tree. */
+@interface QuiverSurface : NSObject {
+@public
+    __weak NSView *view;
+    CALayer *overlay;
+    ptrdiff_t last_n;
+    double last_curves[100][8], last_style[5];
+    bool last_flip_y;
+}
+@end
+
+@implementation QuiverSurface
+- (instancetype)init
+{
+    self = [super init];
+    if (self) last_n = -1;
+    return self;
+}
+@end
 
 static bool pending(emacs_env *env)
 {
@@ -85,15 +99,65 @@ static NSView *find_view(NSString *title)
     return matches.count == 1 ? matches.firstObject : nil;
 }
 
-static void hide_overlay(void)
+static void hide_overlay(QuiverSurface *s)
 {
-    last_n = -1;
-    if (!active_overlay) return;
+    s->last_n = -1;
+    if (!s->overlay) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [active_overlay removeFromSuperlayer];
-    active_overlay = nil;
+    [s->overlay removeFromSuperlayer];
+    s->overlay = nil;
     [CATransaction commit];
+}
+
+/* The opaque Emacs user pointer owns one ARC retain. Explicit clear
+ * removes the layer synchronously. GC must not mutate an AppKit layer
+ * tree: if a drawing is abandoned, transfer its last retain to a block
+ * on the main queue. A never-bound or explicitly cleared handle needs
+ * no deferred work. No native callback retains a Lisp object. */
+static void finalize_surface(void *data)
+{
+    @autoreleasepool {
+        if (!data) return;
+        QuiverSurface *s = (__bridge_transfer QuiverSurface *)data;
+        if (s->overlay) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                hide_overlay(s);
+                s->view = nil;
+            });
+        }
+    }
+}
+
+static QuiverSurface *get_surface(emacs_env *env, emacs_value value)
+{
+    void (*finalizer)(void *) = env->get_user_finalizer(env, value);
+    if (pending(env)) return nil;
+    if (finalizer != finalize_surface) {
+        fail(env, "Quiver NS: invalid surface handle");
+        return nil;
+    }
+    void *data = env->get_user_ptr(env, value);
+    if (pending(env)) return nil;
+    if (!data) {
+        fail(env, "Quiver NS: missing surface handle");
+        return nil;
+    }
+    return (__bridge QuiverSurface *)data;
+}
+
+static emacs_value module_create(emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+    (void)n; (void)args; (void)data;
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return fail(env, "Quiver: must create on the AppKit main thread");
+        QuiverSurface *s = [[QuiverSurface alloc] init];
+        if (!s) return fail(env, "Quiver: could not allocate surface");
+        void *handle = (__bridge_retained void *)s;
+        emacs_value value = env->make_user_ptr(env, finalize_surface, handle);
+        if (pending(env)) finalize_surface(handle);
+        return value;
+    }
 }
 
 /* Lisp coordinates are local to the clip, with a top-left origin.
@@ -134,6 +198,84 @@ static void add_curve(CGMutablePathRef path, const double *p, double height,
                                     d.y - back*dy - spread*dx);
 }
 
+typedef enum { UpdateFailed, UpdateChanged, UpdateUnchanged } UpdateResult;
+
+/* Shared by the module entry point and the headless native layer test.
+ * Only this surface's subtree is touched; the parent remains owned by
+ * Emacs. Each sibling clips its own paths and never installs an NSView. */
+static UpdateResult update_overlay(QuiverSurface *s, CALayer *parent,
+                                   CGFloat scale, const double clip[4],
+                                   ptrdiff_t n, const double curves[][8],
+                                   const double style[5], bool flip_y)
+{
+    CGRect bounds = parent.bounds;
+    /* Native Emacs pixels are logical points on the NS port. */
+    CGFloat y = parent.geometryFlipped ? clip[1]
+                                       : CGRectGetHeight(bounds) - clip[1] - clip[3];
+    CGRect rect = CGRectMake(CGRectGetMinX(bounds) + clip[0],
+                             CGRectGetMinY(bounds) + y, clip[2], clip[3]);
+    CAShapeLayer *shape = nil;
+    if ([s->overlay.sublayers.firstObject isKindOfClass:CAShapeLayer.class])
+        shape = (CAShapeLayer *)s->overlay.sublayers.firstObject;
+
+    /* Geometry alone is insufficient: a replaced layer or a Retina
+     * scale change must repaint even when Lisp sends identical curves. */
+    size_t curve_bytes = (size_t)n * sizeof(curves[0]);
+    if (s->last_n == n && s->last_flip_y == flip_y &&
+        s->overlay && shape && shape.path &&
+        s->overlay.superlayer == parent &&
+        shape.superlayer == s->overlay &&
+        !s->overlay.hidden && !shape.hidden &&
+        CGRectEqualToRect(s->overlay.frame, rect) &&
+        CGRectEqualToRect(shape.frame, s->overlay.bounds) &&
+        s->overlay.contentsScale == scale && shape.contentsScale == scale &&
+        memcmp(s->last_curves, curves, curve_bytes) == 0 &&
+        memcmp(s->last_style, style, sizeof(s->last_style)) == 0)
+        return UpdateUnchanged;
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (!path) return UpdateFailed;
+    for (ptrdiff_t i = 0; i < n; i++)
+        add_curve(path, curves[i], clip[3], flip_y, style[4]);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!s->overlay || s->overlay.superlayer != parent) {
+        [s->overlay removeFromSuperlayer];
+        s->overlay = [CALayer layer];
+        s->overlay.masksToBounds = YES;
+        s->overlay.geometryFlipped = NO;
+        s->overlay.zPosition = 1000;
+        [parent addSublayer:s->overlay];
+        shape = nil;
+    }
+    s->overlay.hidden = NO;
+    s->overlay.frame = rect;
+    s->overlay.contentsScale = scale;
+    if (!shape) {
+        shape = [CAShapeLayer layer];
+        shape.geometryFlipped = NO;
+        shape.fillColor = nil;
+        shape.lineCap = kCALineCapRound;
+        shape.lineJoin = kCALineJoinRound;
+        [s->overlay addSublayer:shape];
+    }
+    shape.hidden = NO;
+    shape.lineWidth = style[4];
+    shape.strokeColor = [NSColor colorWithSRGBRed:style[0] green:style[1]
+                                                 blue:style[2] alpha:style[3]].CGColor;
+    shape.frame = s->overlay.bounds;
+    shape.contentsScale = scale;
+    shape.path = path;
+    [CATransaction commit];
+    CGPathRelease(path);
+    memcpy(s->last_curves, curves, curve_bytes);
+    memcpy(s->last_style, style, sizeof(s->last_style));
+    s->last_n = n;
+    s->last_flip_y = flip_y;
+    return UpdateChanged;
+}
+
 /* Bind once, using a temporary, unique Emacs frame title.  Drawing never
  * searches by title again.  A deallocated view becomes nil automatically. */
 static emacs_value module_bind(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
@@ -141,13 +283,16 @@ static emacs_value module_bind(emacs_env *env, ptrdiff_t nargs, emacs_value *arg
     (void)nargs; (void)data;
     @autoreleasepool {
         if (![NSThread isMainThread]) return fail(env, "Quiver: must bind on the AppKit main thread");
+        QuiverSurface *s = get_surface(env, args[0]);
+        if (!s) return (emacs_value)NULL;
+        ++args;
         NSString *title = read_string(env, args[0]);
         if (pending(env)) return (emacs_value)NULL;
         NSView *view = find_view(title);
         if (!view || !view.layer)
             return fail(env, "Quiver: no unique layer-backed EmacsView for the frame title");
-        hide_overlay();
-        active_view = view;
+        hide_overlay(s);
+        s->view = view;
         return env->intern(env, "t");
     }
 }
@@ -157,6 +302,9 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
     (void)nargs; (void)data;
     @autoreleasepool {
         if (![NSThread isMainThread]) return fail(env, "Quiver: must run on the AppKit main thread");
+        QuiverSurface *s = get_surface(env, args[0]);
+        if (!s) return (emacs_value)NULL;
+        ++args;
         double clip[4], style[5];
         if (!read_vector(env, args[0], 4, clip) || clip[2] <= 0 || clip[3] <= 0)
             return fail(env, "Quiver: invalid clip rectangle");
@@ -170,13 +318,13 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
                 return fail(env, "Quiver: RGBA components must be between zero and one");
         bool flip_y = env->is_not_nil(env, args[3]);
         if (pending(env)) return (emacs_value)NULL;
-        NSView *view = active_view;
+        NSView *view = s->view;
         if (!view || !view.window || !view.layer) {
-            hide_overlay();
+            hide_overlay(s);
             return fail(env, "Quiver: the bound native view no longer exists; attach again");
         }
-        if (n == 0) {
-            hide_overlay();
+        if (n == 0 || style[3] == 0) {
+            hide_overlay(s);
             return env->intern(env, "t");
         }
         double curves[100][8];
@@ -186,112 +334,102 @@ static emacs_value module_update(emacs_env *env, ptrdiff_t nargs, emacs_value *a
                 return fail(env, "Quiver: invalid cubic curve");
         }
 
-        CALayer *parent = view.layer;
-        CGRect bounds = parent.bounds;
-        /* Native Emacs pixels are logical points on the NS port. */
-        CGFloat y = parent.geometryFlipped ? clip[1]
-                                           : CGRectGetHeight(bounds) - clip[1] - clip[3];
-        CGRect rect = CGRectMake(CGRectGetMinX(bounds) + clip[0],
-                                 CGRectGetMinY(bounds) + y, clip[2], clip[3]);
-        CGFloat scale = view.window.backingScaleFactor;
-        CAShapeLayer *shape = nil;
-        if ([active_overlay.sublayers.firstObject isKindOfClass:CAShapeLayer.class])
-            shape = (CAShapeLayer *)active_overlay.sublayers.firstObject;
-
-        /* Geometry alone is insufficient: a replaced layer or a Retina
-         * scale change must repaint even when Lisp sends identical curves. */
-        size_t curve_bytes = (size_t)n * sizeof(curves[0]);
-        if (last_n == n && last_flip_y == flip_y &&
-            active_overlay && shape && shape.path &&
-            active_overlay.superlayer == parent &&
-            shape.superlayer == active_overlay &&
-            !active_overlay.hidden && !shape.hidden &&
-            CGRectEqualToRect(active_overlay.frame, rect) &&
-            CGRectEqualToRect(shape.frame, active_overlay.bounds) &&
-            active_overlay.contentsScale == scale && shape.contentsScale == scale &&
-            memcmp(last_curves, curves, curve_bytes) == 0 &&
-            memcmp(last_style, style, sizeof(style)) == 0)
+        UpdateResult result = update_overlay(s, view.layer, view.window.backingScaleFactor,
+                                             clip, n, curves, style, flip_y);
+        if (result == UpdateFailed)
+            return fail(env, "Quiver: could not allocate path");
+        if (result == UpdateUnchanged)
             return env->intern(env, ":unchanged");
-
-        CGMutablePathRef path = CGPathCreateMutable();
-        if (!path) return fail(env, "Quiver: could not allocate path");
-        for (ptrdiff_t i = 0; i < n; i++)
-            add_curve(path, curves[i], clip[3], flip_y, style[4]);
-
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        if (!active_overlay || active_overlay.superlayer != parent) {
-            [active_overlay removeFromSuperlayer];
-            active_overlay = [CALayer layer];
-            active_overlay.masksToBounds = YES;
-            active_overlay.geometryFlipped = NO;
-            active_overlay.zPosition = 1000;
-            [parent addSublayer:active_overlay];
-            shape = nil;
-        }
-        active_overlay.frame = rect;
-        active_overlay.contentsScale = scale;
-        if (!shape) {
-            shape = [CAShapeLayer layer];
-            shape.geometryFlipped = NO;
-            shape.fillColor = nil;
-            shape.lineCap = kCALineCapRound;
-            shape.lineJoin = kCALineJoinRound;
-            [active_overlay addSublayer:shape];
-        }
-        shape.lineWidth = style[4];
-        shape.strokeColor = [NSColor colorWithSRGBRed:style[0] green:style[1]
-                                                     blue:style[2] alpha:style[3]].CGColor;
-        shape.frame = active_overlay.bounds;
-        shape.contentsScale = scale;
-        shape.path = path;
-        [CATransaction commit];
-        CGPathRelease(path);
-        memcpy(last_curves, curves, curve_bytes);
-        memcpy(last_style, style, sizeof(style));
-        last_n = n;
-        last_flip_y = flip_y;
         return env->intern(env, "t");
     }
 }
 
 static emacs_value module_clear(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
-    (void)nargs; (void)args; (void)data;
+    (void)nargs; (void)data;
     @autoreleasepool {
         if (![NSThread isMainThread]) return fail(env, "Quiver: must clear on the AppKit main thread");
-        hide_overlay();
-        active_view = nil;
+        QuiverSurface *s = get_surface(env, args[0]);
+        if (!s) return (emacs_value)NULL;
+        hide_overlay(s);
+        s->view = nil;
         return env->intern(env, "t");
     }
 }
 
 static emacs_value module_hide(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
-    (void)nargs; (void)args; (void)data;
+    (void)nargs; (void)data;
     @autoreleasepool {
         if (![NSThread isMainThread]) return fail(env, "Quiver: must hide on the AppKit main thread");
-        hide_overlay();
+        QuiverSurface *s = get_surface(env, args[0]);
+        if (!s) return (emacs_value)NULL;
+        hide_overlay(s);
         return env->intern(env, "t");
     }
 }
 
 static emacs_value module_inspect(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
-    (void)nargs; (void)args; (void)data;
+    (void)nargs; (void)data;
     @autoreleasepool {
         if (![NSThread isMainThread]) return fail(env, "Quiver: must inspect on the AppKit main thread");
-        NSView *view = active_view;
+        QuiverSurface *s = get_surface(env, args[0]);
+        if (!s) return (emacs_value)NULL;
+        NSView *view = s->view;
         if (!view) return fail(env, "Quiver: no bound native view");
         NSString *info = [NSString stringWithFormat:
             @"view=%@ bounds=%@ isFlipped=%d layer=%@ layerFlipped=%d scale=%.2f overlay=%@",
             NSStringFromClass(view.class), NSStringFromRect(view.bounds), view.isFlipped,
             view.layer ? NSStringFromClass(view.layer.class) : @"nil",
             view.layer.geometryFlipped, view.window.backingScaleFactor,
-            active_view == view && active_overlay.superlayer == view.layer && active_overlay
-                ? NSStringFromRect(NSRectFromCGRect(active_overlay.frame)) : @"none"];
+            s->view == view && s->overlay.superlayer == view.layer && s->overlay
+                ? NSStringFromRect(NSRectFromCGRect(s->overlay.frame)) : @"none"];
         const char *utf8 = info.UTF8String;
         return env->make_string(env, utf8, (ptrdiff_t)strlen(utf8));
+    }
+}
+
+/* Structured native state for lifecycle checks and geometry polling.
+ * No pointer addresses escape to Lisp. A missing view is unbound;
+ * a replaced/detached parent or changed backing scale queues a repaint. */
+static emacs_value module_state(emacs_env *env, ptrdiff_t n, emacs_value *args, void *data)
+{
+    (void)n; (void)data;
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return fail(env, "Quiver: must inspect on the AppKit main thread");
+        QuiverSurface *s = get_surface(env, args[0]);
+        if (!s) return (emacs_value)NULL;
+        NSView *view = s->view;
+        CALayer *parent = view.layer;
+        bool bound = view && view.window && parent;
+        CAShapeLayer *shape = nil;
+        if ([s->overlay.sublayers.firstObject isKindOfClass:CAShapeLayer.class])
+            shape = (CAShapeLayer *)s->overlay.sublayers.firstObject;
+        bool attached = bound && s->overlay && s->overlay.superlayer == parent &&
+            shape && shape.superlayer == s->overlay && shape.path &&
+            !s->overlay.hidden && !shape.hidden;
+        CGRect r = attached ? s->overlay.frame : CGRectZero;
+        CGRect bounds = parent ? parent.bounds : CGRectZero;
+        double scale = bound ? view.window.backingScaleFactor : 0;
+        emacs_value info[] = {
+            env->intern(env, ":bound"), env->intern(env, bound ? "t" : "nil"),
+            env->intern(env, ":attached"), env->intern(env, attached ? "t" : "nil"),
+            env->intern(env, ":scale"), env->make_float(env, scale),
+            env->intern(env, ":layer-scale"), env->make_float(env, s->overlay ? s->overlay.contentsScale : 0),
+            env->intern(env, ":width"), env->make_float(env, bounds.size.width),
+            env->intern(env, ":height"), env->make_float(env, bounds.size.height),
+            env->intern(env, ":origin-x"), env->make_float(env, bounds.origin.x),
+            env->intern(env, ":origin-y"), env->make_float(env, bounds.origin.y),
+            env->intern(env, ":flipped"), env->intern(env, parent.geometryFlipped ? "t" : "nil"),
+            env->intern(env, ":x"), env->make_float(env, r.origin.x),
+            env->intern(env, ":y"), env->make_float(env, r.origin.y),
+            env->intern(env, ":clip-width"), env->make_float(env, r.size.width),
+            env->intern(env, ":clip-height"), env->make_float(env, r.size.height),
+            env->intern(env, ":curves"), env->make_integer(env, attached ? s->last_n : 0),
+            env->intern(env, ":stroke-width"), env->make_float(env, attached ? shape.lineWidth : 0)
+        };
+        return env->funcall(env, env->intern(env, "list"), sizeof(info)/sizeof(info[0]), info);
     }
 }
 
@@ -309,18 +447,23 @@ int emacs_module_init(struct emacs_runtime *runtime)
     if (runtime->size < (ptrdiff_t)sizeof(*runtime)) return 1;
     emacs_env *env = runtime->get_environment(runtime);
     if (env->size < (ptrdiff_t)sizeof(*env)) return 2;
-    register_function(env, "quiver-native-bind", 1, module_bind,
-         "Bind to the unique native EmacsView matching TITLE.");
+    register_function(env, "quiver-native-create", 0, module_create,
+         "Allocate one independent NS drawing handle.");
     if (pending(env)) return 3;
-    register_function(env, "quiver-native-update", 4, module_update,
-         "Draw CURVES in CLIP on bound view; STYLE is RGBA and width; FLIP-Y controls path orientation. Return :unchanged if the native layer needs no update.");
+    register_function(env, "quiver-native-bind", 2, module_bind,
+         "Bind HANDLE to the unique native EmacsView matching TITLE.");
     if (pending(env)) return 3;
-    register_function(env, "quiver-native-hide", 0, module_hide,
+    register_function(env, "quiver-native-update", 5, module_update,
+         "Draw HANDLE's CURVES in CLIP on bound view; STYLE is RGBA and width; FLIP-Y controls path orientation. Return :unchanged if the native layer needs no update.");
+    if (pending(env)) return 3;
+    register_function(env, "quiver-native-hide", 1, module_hide,
          "Hide the overlay without detaching from the bound view.");
     if (pending(env)) return 3;
-    register_function(env, "quiver-native-clear", 0, module_clear, "Remove the experimental overlay.");
+    register_function(env, "quiver-native-clear", 1, module_clear, "Remove only HANDLE's overlay and binding.");
     if (pending(env)) return 3;
-    register_function(env, "quiver-native-inspect", 0, module_inspect, "Report bound native view geometry.");
+    register_function(env, "quiver-native-inspect", 1, module_inspect, "Report HANDLE's bound native view geometry.");
+    if (pending(env)) return 3;
+    register_function(env, "quiver-native-state", 1, module_state, "Report HANDLE's native attachment and backing geometry.");
     if (pending(env)) return 3;
     emacs_value feature = env->intern(env, "quiver-native");
     env->funcall(env, env->intern(env, "provide"), 1, &feature);

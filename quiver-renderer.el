@@ -28,11 +28,13 @@
 (defvar quiver-x11-rendering)
 (declare-function quiver--x11-alpha-backend "quiver-x11-alpha" (mode))
 
-(declare-function quiver-native-bind "quiver-native" (title))
-(declare-function quiver-native-update "quiver-native" (clip curves style flip-y))
-(declare-function quiver-native-hide "quiver-native" ())
-(declare-function quiver-native-clear "quiver-native" ())
-(declare-function quiver-native-inspect "quiver-native" ())
+(declare-function quiver-native-create "quiver-native" ())
+(declare-function quiver-native-bind "quiver-native" (handle title))
+(declare-function quiver-native-update "quiver-native" (handle clip curves style flip-y))
+(declare-function quiver-native-hide "quiver-native" (handle))
+(declare-function quiver-native-clear "quiver-native" (handle))
+(declare-function quiver-native-inspect "quiver-native" (handle))
+(declare-function quiver-native-state "quiver-native" (handle))
 
 (declare-function quiver-x11-create "quiver-x11-native" ())
 (declare-function quiver-x11-bind "quiver-x11-native" (handle display id))
@@ -85,15 +87,14 @@ No operation may select a window, modify the buffer or intercept input."
       (unless (file-exists-p file)
         (user-error "Native module not built: run M-x quiver-build-native (in %s)" directory))
       (module-load file)))
-  (unless (and (fboundp 'quiver-native-bind)
-               (fboundp 'quiver-native-update)
-               (fboundp 'quiver-native-hide)
-               (fboundp 'quiver-native-clear)
-               (fboundp 'quiver-native-inspect))
+  (unless (cl-every #'fboundp '(quiver-native-create quiver-native-bind
+                              quiver-native-update quiver-native-hide
+                              quiver-native-clear quiver-native-inspect
+                              quiver-native-state))
     (user-error "Old native module loaded: rebuild and restart Emacs")))
 
-(defun quiver--ns-bind (frame)
-  "Bind the native renderer to FRAME without guessing its Cocoa identity.
+(defun quiver--ns-bind (handle frame)
+  "Bind HANDLE to FRAME without guessing its Cocoa identity.
 Use a unique temporary title for the initial synchronous lookup, then restore
 its original title.  The module keeps only a weak reference to the native view."
   (let ((old-title (frame-parameter frame 'title))
@@ -102,18 +103,44 @@ its original title.  The module keeps only a weak reference to the native view."
     (unwind-protect
         (progn
           (set-frame-parameter frame 'title token)
-          (quiver-native-bind token))
+          (quiver-native-bind handle token))
       (when (frame-live-p frame)
         (set-frame-parameter frame 'title old-title)))))
 
+(defun quiver--ns-geometry-key (handle)
+  "Read HANDLE's native geometry and detect loss of its weak view."
+  (let ((state (quiver-native-state handle)))
+    (unless (plist-get state :bound)
+      (error "Quiver NS: lost native view"))
+    (mapcar (lambda (key) (plist-get state key))
+            '(:width :height :origin-x :origin-y :flipped :scale
+              :attached :layer-scale))))
+
+(defun quiver--ns-instantiate (_frame)
+  "Return a private operation set with one native CoreAnimation handle."
+  (let (handle)
+    (quiver--renderer-create
+     :name 'ns
+     :bind (lambda (frame)
+             (unless handle (setq handle (quiver-native-create)))
+             (quiver--ns-bind handle frame))
+     :update (lambda (&rest args) (apply #'quiver-native-update handle args))
+     :hide (lambda () (when handle (quiver-native-hide handle)))
+     :clear (lambda ()
+              (when handle
+                (unwind-protect (quiver-native-clear handle)
+                  (setq handle nil))))
+     :inspect (lambda ()
+                (if handle (quiver-native-state handle)
+                  '(:bound nil :attached nil)))
+     :geometry-key (lambda ()
+                     (unless handle (error "Quiver NS: lost native handle"))
+                     (quiver--ns-geometry-key handle)))))
+
 (defconst quiver--ns-renderer
   (quiver--renderer-create
-   :name 'ns :load #'quiver--ns-load :bind #'quiver--ns-bind
-   :update (lambda (&rest args) (apply #'quiver-native-update args))
-   :hide (lambda () (quiver-native-hide))
-   :clear (lambda () (quiver-native-clear))
-   :inspect (lambda () (quiver-native-inspect)))
-  "Adapter for the existing CoreAnimation module ABI.")
+   :name 'ns :load #'quiver--ns-load :instantiate #'quiver--ns-instantiate)
+  "Factory for independent CoreAnimation layer trees.")
 
 (defun quiver--x11-load (frame directory)
   "Load the Linux X11 renderer from DIRECTORY for FRAME."

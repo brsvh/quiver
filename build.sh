@@ -48,6 +48,12 @@ if [[ "$platform" == Darwin ]]; then
         -I "$EMACS_INCLUDE" -framework AppKit -framework QuartzCore -framework CoreGraphics \
         native/quiver.m -o "$tmp/quiver-native$suffix"
     output="quiver-native$suffix"
+    if [[ "${QUIVER_NS_LAYER_TEST:-0}" == 1 ]]; then
+        xcrun clang -arch "$target" -fobjc-arc -fmodules -Wall -Wextra -O2 \
+            -I "$EMACS_INCLUDE" -framework AppKit -framework QuartzCore -framework CoreGraphics \
+            tests/quiver-ns-layer-test.m -o "$tmp/quiver-ns-layer-test"
+        "$tmp/quiver-ns-layer-test"
+    fi
 else
     case "$(uname -m)" in
         aarch64|arm64) host=arm64 ;;

@@ -173,9 +173,11 @@ Development demonstrations live in `examples/` and are not distributed in MELPA 
 The CI matrix runs byte compilation, ERT and an isolated package-vc
 installation on Emacs 30.1/30.2/31.1 on Linux and 30.2/31.1 on macOS.
 `make package-smoke` uses a Git checkout and may generate ignored package
-metadata in it. `make native-smoke` checks compilation and module registration
-on macOS, but does not exercise graphical interaction: the CI Emacs binaries
-are headless. GUI geometry and mouse interaction remain manual tests.
+metadata in it. `make native-smoke` checks compilation, independent native
+CoreAnimation layer trees and module registration on macOS. CI Emacs binaries
+are headless, so real NS view attachment, pixels and mouse interaction still
+require a graphical Mac. Run `make ns-gui-smoke` with an NS Emacs executable
+and follow the prompts to inspect independent splits.
 
 ## Configuration
 
@@ -339,7 +341,7 @@ Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Way
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
-- On macOS, initial native view selection uses temporary frame-title matching, then a weak view reference. X11 binds by the inner window ID.
+- On macOS, each drawing owns its own clipped CoreAnimation layer tree and weak view reference. Initial binding uses temporary frame-title matching. X11 binds by the inner window ID.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
 - Stale replies are discarded. Eglot cancellation is logical only; lsp-mode requests additionally use cancellation tokens.
 - lsp-mode currently requires version 10's position codecs and one ordinary workspace. It honors explicit UTF-8/16/32 and the protocol's UTF-16 default for Quiver queries, without changing the client's own settings or document synchronization. If a client sends incorrect incremental updates, Quiver cannot repair them.
@@ -353,7 +355,7 @@ See the implementation for the renderer, controller, provider and native module 
 
 ## Linux renderer development
 
-The graphical renderer contract is in `quiver-renderer.el`; the existing NS adapter retains the same native module ABI. The Linux X11 adapter binds by native window ID, uses a separate checked XCB connection for the child, and can use a compositor-owned ARGB sibling through the optional C helper. See [Linux GUI development](docs/linux-development.md) for the isolated Docker desktop and graphical tests.
+The graphical renderer contract is in `quiver-renderer.el`; native NS, X11 and PGTK modules now use independent drawing handles. Rebuild these modules and restart Emacs when updating from the old singleton ABI. The Linux X11 adapter binds by native window ID, uses a separate checked XCB connection for the child, and can use a compositor-owned ARGB sibling through the optional C helper. See [Linux GUI development](docs/linux-development.md) for the isolated Docker desktop and graphical tests.
 
 The [Wayland/PGTK lab](docs/wayland-development.md) builds the installed native GTK renderer and runs graphical integration checks on Emacs 30 and 31.
 
