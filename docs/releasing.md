@@ -13,12 +13,19 @@ metadata and dynamically loaded development-fixture functions. The dense
 636 ms in the X11 lab; identical measured input incurred no new scoring.
 That is a CI fixture timing, not a desktop latency guarantee.
 
-Before merging the release preparation PR, perform the graphical NS
-smoke below and the actual two-file Eglot demo. Check the release
-candidate's own full CI, review the source and capture a real updated
-example screenshot or recording if possible. Mixed-DPI tests cover
-single-frame moves and independent frames at the tested scales; simultaneous
-multi-frame mixed-monitor moves are not claimed as verified.
+The [release preparation PR](https://github.com/vidjuheffex/quiver/pull/39)
+merged after a [green full-matrix run](https://github.com/vidjuheffex/quiver/actions/runs/49171584181).
+The maintainer reported successful graphical NS and cross-file smoke checks,
+then encountered an intermittent native abort. The [NS stability correction](https://github.com/vidjuheffex/quiver/pull/40)
+merged at `fe409c53` after [both macOS lanes passed](https://github.com/vidjuheffex/quiver/actions/runs/49174493720)
+and the maintainer reported the rebuilt cross-file demo worked.
+These are maintainer-reported desktop results, not exhaustive crash validation.
+
+Require a green full-matrix run on the final candidate and verify the
+merged tree is identical to the tested tree before tagging v0.6.0.
+Mixed-DPI tests cover single-frame moves and independent frames at the
+tested scales; simultaneous multi-frame mixed-monitor moves are not
+claimed as verified.
 
 ## Release checklist
 
@@ -59,7 +66,7 @@ For the cross-file desktop check, use a separate fresh graphical Emacs:
 
 ```sh
 make cross-file-demo
-````
+```
 
 This development-only command needs Git and Python 3, but no external
 language server. Real Eglot manages `definition.qv` and `reference.qv`

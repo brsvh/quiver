@@ -47,11 +47,20 @@
   frame and minibuffer host. Separate graphical terminals and text
   terminals are not pooled. The selected-frame policy remains default.
 
+### macOS stability
+
+- Correct a native-state timer crash involving an invalid Objective-C
+  autorelease-pool token during Emacs event processing. The NS module
+  uses the host pool lifetime and snapshots native state before building
+  Lisp results. Native ABI and rendering behavior remain unchanged.
+- Regression tests exercise host pool rotation and Lisp reentry.
+
 ### Upgrading
 
 Emacs 30.1 remains the minimum version. Existing provider hooks,
 selected-frame/window defaults and NS/X11/PGTK native interfaces are
-unchanged from 0.5.x. Windows visible-frame mode requires the version 2
+unchanged from 0.5.x. On macOS rebuild the module and restart Emacs for
+the stability correction. Windows visible-frame mode requires the version 2
 helper; clear active arrows and run `M-x quiver-build-native`. The old
 version 1 helper remains usable with selected-frame scope. Native
 compilation is never automatic.
@@ -63,8 +72,13 @@ including native split-spanning, obstacle-aware X11 drawing, independent
 top-level frame lifecycle on Linux and Windows, physical input, real
 Windows 100/125/150% scaling, the existing live DPI probes, ERT,
 real lsp-mode cross-file transport and source-only archive installation.
-Package-lint reported zero errors and warnings. Graphical macOS remains
-a desktop maintainer check; see [release validation](docs/releasing.md).
+Package-lint reported zero errors and warnings. The [release preparation
+run](https://github.com/vidjuheffex/quiver/actions/runs/49171584181)
+passed all 19 jobs. The subsequent [NS stability fix](https://github.com/vidjuheffex/quiver/pull/40)
+passed both macOS lanes, including the pool-rotation regression.
+The maintainer reported successful graphical NS and cross-file smoke
+checks and confirmed the corrected cross-file demo worked.
+See [release validation](docs/releasing.md).
 
 Picom 12.5 XRender incremental-damage spanning can corrupt final
 scrollbar composition while both native source buffers are correct.
