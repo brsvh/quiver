@@ -580,6 +580,128 @@ def installed_renderer(editor, helper, original, out):
     print("Installed Win32 mode cleanup passed", flush=True)
 
 
+def simultaneous_windows(editor, helper, original, out):
+    """Verify two installed worker HWNDs coexist over distinct real splits."""
+    root = out / "multi-window"
+    root.mkdir(exist_ok=True)
+    fixture_command(editor, out, "multi-setup")
+    geoms = json.loads((out / "multi-geometry.json").read_text())
+    assert len(geoms) == 2
+    hwnd = original["hwnd"]
+    assert all(g["hwnd"] == hwnd for g in geoms)
+    bounds = [clip_rect(g) for g in geoms]
+    assert bounds[0][3] <= bounds[1][1], "Split clips overlap"
+    activate(geoms[0])
+    park(hwnd)
+    before = [screenshot(root / f"before-{i}.png", rect)
+              for i, rect in enumerate(bounds)]
+
+    # Compare against the independently captured native raster in each
+    # clip. No test-only drawing API is used by the installed instances.
+    raws = []
+    for i, geom in enumerate(geoms):
+        reference, overlay = open_worker(helper, geom, root / f"reference-{i}")
+        try:
+            raw = (root / f"reference-{i}" / "surface.bgra").read_bytes()
+            compare(root, before[i],
+                    screenshot(root / f"reference-{i}.png", bounds[i]), raw)
+            assert user.PostMessageW(overlay, 0x0010, 0, 0)
+            wait_retired(reference, overlay)
+            raws.append(raw)
+        finally:
+            if reference.poll() is None:
+                reference.terminate()
+                reference.wait(timeout=8)
+
+    def state():
+        return json.loads((out / "multi-status.json").read_text())
+
+    def both_drawn():
+        values = state()
+        if all(v["active"] and v["status"] == "drawn" and v["worker"]
+               and v["hwnd"] and user.IsWindowVisible(v["hwnd"]) for v in values):
+            return values
+
+    def unchanged_owner(index, first, current):
+        assert current[index]["worker"] == first[index]["worker"]
+        assert current[index]["hwnd"] == first[index]["hwnd"]
+
+    def verify(index, stage):
+        painted = screenshot(root / f"{stage}-{index}.png", bounds[index])
+        ink = compare(root, before[index], painted, raws[index])
+        hit = user.WindowFromPoint(W.POINT(bounds[index][0]+ink[0],
+                                         bounds[index][1]+ink[1]))
+        assert user.GetAncestor(hit, 2) == hwnd, "Arrow intercepted physical input"
+        return painted
+
+    fixture_command(editor, out, "multi-draw")
+    first = wait_for(both_drawn, "Two installed split surfaces did not coexist", 20)
+    assert len({v["worker"] for v in first}) == 2
+    assert len({v["hwnd"] for v in first}) == 2
+    for i, v in enumerate(first):
+        assert user.GetWindow(v["hwnd"], 4) == hwnd
+        assert user.GetDpiForWindow(v["hwnd"]) == monitor_dpi(hwnd)
+        assert window_rect(v["hwnd"]) == bounds[i]
+    painted = [verify(i, "both") for i in range(2)]
+    print(f"Win32 simultaneous split overlays: {first}", flush=True)
+
+    # Physical clicks must select the intended split and its real text,
+    # not the transparent overlay. Selection must not retire either one.
+    for i, geom in enumerate(geoms):
+        click(hwnd, geom["target_click"])
+        wait_for(lambda: state()[i]["selected"] and
+                 geom["target"][0] <= state()[i]["point"] < geom["target"][1],
+                 "Click-through did not select the split's target")
+        click(hwnd, geom["source_click"])
+        wait_for(lambda: geom["source"][0] <= state()[i]["point"] < geom["source"][1],
+                 "Click-through did not return to the split's source")
+        unchanged_owner(0, first, state())
+        unchanged_owner(1, first, state())
+    park(hwnd)
+
+    # Capture the current baseline after selection, then compare the
+    # unaffected sibling while a different stroke is acknowledged in A.
+    before_change = screenshot(root / "before-change-0.png", bounds[0])
+    sibling = screenshot(root / "before-change-1.png", bounds[1])
+    fixture_command(editor, out, "multi-narrow-first")
+    narrow = wait_for(lambda: both_drawn() and
+                      state()[0]["serial"] > first[0]["serial"] and state(),
+                      "First split did not acknowledge its new style")
+    unchanged_owner(0, first, narrow)
+    unchanged_owner(1, first, narrow)
+    assert narrow[1]["serial"] == first[1]["serial"], "Sibling redraw was not isolated"
+    changed = screenshot(root / "narrow-0.png", bounds[0])
+    assert sum(a != b for a,b in zip(before_change.getdata(), changed.getdata())) > 30
+    assert sum(a != b for a,b in zip(sibling.getdata(),
+                                   screenshot(root / "narrow-1.png", bounds[1]).getdata())) <= 80
+    fixture_command(editor, out, "multi-restore-first")
+    restored = wait_for(lambda: both_drawn() and
+                        state()[0]["serial"] > narrow[0]["serial"] and state(),
+                        "First split did not acknowledge restored style")
+    unchanged_owner(0, first, restored)
+    unchanged_owner(1, first, restored)
+    assert restored[1]["serial"] == first[1]["serial"]
+    verify(0, "restored")
+    verify(1, "restored")
+
+    # Retire only the first instance; the second HWND, serial and pixels
+    # must remain exactly those of its original drawing.
+    fixture_command(editor, out, "multi-clear-first")
+    wait_for(lambda: not state()[0]["active"] and not user.IsWindow(first[0]["hwnd"]),
+             "First split did not clear")
+    remaining = state()
+    unchanged_owner(1, first, remaining)
+    assert remaining[1]["serial"] == first[1]["serial"]
+    assert user.IsWindowVisible(first[1]["hwnd"])
+    after = screenshot(root / "cleared-0.png", bounds[0])
+    assert sum(a != b for a,b in zip(before[0].getdata(), after.getdata())) <= 80
+    verify(1, "remaining")
+    print("Win32 two installed split surfaces independently updated and cleared", flush=True)
+    fixture_command(editor, out, "multi-cleanup")
+    wait_for(lambda: not user.IsWindow(first[1]["hwnd"]), "Second split survived cleanup")
+    print("Win32 simultaneous split cleanup passed", flush=True)
+
+
 def live_dpi_transition(editor, helper, dpi_lab, original, out):
     """Change real desktop DPI while one Emacs frame remains alive.
 
@@ -765,6 +887,8 @@ def main(emacs, helper, out):
                 assert remaining <= 80, f"Clear left {remaining} changed pixels"
                 print(f"Real Win32 layered-window probe passed: {remaining} after clear", flush=True)
             installed_renderer(editor, helper, geom, out)
+            simultaneous_windows(editor, helper, geom, out)
+            geom = fixture_command(editor, out, "geometry")
             if expected_scale == 100:
                 # Installed semantic activation may have caused redisplay;
                 # the independent lifecycle probe must use fresh geometry.

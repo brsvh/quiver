@@ -203,12 +203,7 @@ title even if the widget is missing, ambiguous or not on Wayland."
   "Native GTK draw-after adapter for Wayland.")
 
 (declare-function quiver-win32--load "quiver-win32" (frame directory))
-(declare-function quiver-win32--bind "quiver-win32" (frame))
-(declare-function quiver-win32--update "quiver-win32" (clip curves style flip-y))
-(declare-function quiver-win32--hide "quiver-win32" ())
-(declare-function quiver-win32--clear "quiver-win32" ())
-(declare-function quiver-win32--inspect "quiver-win32" ())
-(declare-function quiver-win32--geometry-key "quiver-win32" ())
+(declare-function quiver-win32--instantiate "quiver-win32" (frame))
 
 (defconst quiver--w32-renderer
   (quiver--renderer-create
@@ -216,13 +211,8 @@ title even if the widget is missing, ambiguous or not on Wayland."
    :load (lambda (frame directory)
            (require 'quiver-win32)
            (quiver-win32--load frame directory))
-   :bind (lambda (frame) (quiver-win32--bind frame))
-   :update (lambda (&rest args) (apply #'quiver-win32--update args))
-   :hide (lambda () (quiver-win32--hide))
-   :clear (lambda () (quiver-win32--clear))
-   :inspect (lambda () (quiver-win32--inspect))
-   :geometry-key (lambda () (quiver-win32--geometry-key)))
-  "Independently pumped, translucent Win32 layered surface.")
+   :instantiate (lambda (frame) (quiver-win32--instantiate frame)))
+  "Factory for independently pumped Win32 layered surfaces.")
 
 (defvar quiver--renderers (list (cons 'ns quiver--ns-renderer)
                               (cons 'x quiver--x11-renderer)

@@ -64,3 +64,15 @@ arrows. Internal attachment is non-destructive and accepts concurrent
 sessions only when their renderer descriptor provides an independent
 instance factory. Existing native backends remain singleton descriptors
 until individually migrated; selected-window policy is unchanged.
+
+### Windows backend migration
+
+The Win32 descriptor now creates a separate Lisp worker object and native
+process for every drawing session. Process filters, sentinels, acknowledgements,
+deadlines, diagnostics and cleanup are instance-local. The existing native
+helper protocol and per-process ownership are unchanged. The GUI lab checks
+two installed workers in disjoint clips of the same real frame at all three
+existing scales, verifies both against the reference raster, clicks both
+splits, changes one instance's style without updating the other, and clears
+one without affecting its sibling. Public automatic activation remains
+selected-window-only until the other backends and controller policy migrate.
