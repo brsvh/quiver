@@ -1,0 +1,677 @@
+"""Strict, real desktop smoke test for the standalone Win32 probe."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+import ctypes as C
+from ctypes import wintypes as W
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from PIL import ImageGrab
+
+
+user = C.WinDLL("user32", use_last_error=True)
+dwm = C.WinDLL("dwmapi")
+shcore = C.WinDLL("shcore")
+HWND = W.HWND
+
+
+class WindowInfo(C.Structure):
+    _fields_ = [
+        ("cbSize", W.DWORD),
+        ("rcWindow", W.RECT),
+        ("rcClient", W.RECT),
+        ("dwStyle", W.DWORD),
+        ("dwExStyle", W.DWORD),
+        ("dwWindowStatus", W.DWORD),
+        ("cxWindowBorders", W.UINT),
+        ("cyWindowBorders", W.UINT),
+        ("atomWindowType", W.WORD),
+        ("wCreatorVersion", W.WORD),
+    ]
+
+
+user.GetWindowInfo.argtypes = [HWND, C.POINTER(WindowInfo)]
+user.GetWindowInfo.restype = W.BOOL
+user.MonitorFromWindow.argtypes = [HWND, W.DWORD]
+user.MonitorFromWindow.restype = W.HANDLE
+shcore.GetDpiForMonitor.argtypes = [W.HANDLE, C.c_int, C.POINTER(W.UINT), C.POINTER(W.UINT)]
+shcore.GetDpiForMonitor.restype = C.c_long
+user.SetProcessDpiAwarenessContext.argtypes = [C.c_void_p]
+user.SetProcessDpiAwarenessContext.restype = W.BOOL
+user.GetForegroundWindow.restype = HWND
+user.GetDpiForWindow.argtypes = [HWND]
+user.GetDpiForWindow.restype = W.UINT
+user.SetForegroundWindow.argtypes = [HWND]
+user.SetForegroundWindow.restype = W.BOOL
+user.WindowFromPoint.argtypes = [W.POINT]
+user.WindowFromPoint.restype = HWND
+user.GetAncestor.argtypes = [HWND, W.UINT]
+user.GetAncestor.restype = HWND
+user.IsWindow.argtypes = [HWND]
+user.IsWindow.restype = W.BOOL
+user.IsWindowVisible.argtypes = [HWND]
+user.IsWindowVisible.restype = W.BOOL
+user.SetCursorPos.argtypes = [C.c_int, C.c_int]
+user.SetCursorPos.restype = W.BOOL
+user.mouse_event.argtypes = [W.DWORD, W.DWORD, W.DWORD, W.DWORD, C.c_size_t]
+user.GetWindow.argtypes = [HWND, W.UINT]
+user.GetWindow.restype = HWND
+user.GetSystemMetrics.argtypes = [C.c_int]
+user.GetSystemMetrics.restype = C.c_int
+user.PostMessageW.argtypes = [HWND, W.UINT, W.WPARAM, W.LPARAM]
+user.PostMessageW.restype = W.BOOL
+user.GetWindowLongW.argtypes = [HWND, C.c_int]
+user.GetWindowLongW.restype = W.LONG
+user.GetWindowRect.argtypes = [HWND, C.POINTER(W.RECT)]
+user.GetWindowRect.restype = W.BOOL
+user.SetWindowPos.argtypes = [HWND, HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
+user.SetWindowPos.restype = W.BOOL
+user.ShowWindowAsync.argtypes = [HWND, C.c_int]
+user.ShowWindowAsync.restype = W.BOOL
+user.IsIconic.argtypes = [HWND]
+user.IsIconic.restype = W.BOOL
+user.RedrawWindow.argtypes = [HWND, C.c_void_p, C.c_void_p, W.UINT]
+user.RedrawWindow.restype = W.BOOL
+
+
+def wait_for(predicate, message, seconds=12):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            result = predicate()
+        except (OSError, ValueError):
+            result = None
+        if result:
+            return result
+        time.sleep(.08)
+    raise AssertionError(message)
+
+
+def physical_client(hwnd):
+    info = WindowInfo()
+    info.cbSize = C.sizeof(info)
+    assert user.GetWindowInfo(hwnd, C.byref(info)), "GetWindowInfo failed"
+    r = info.rcClient
+    assert r.right > r.left and r.bottom > r.top
+    return r.left, r.top, r.right, r.bottom
+
+
+def monitor_dpi(hwnd):
+    # The PM-aware test process can query the effective monitor DPI
+    # independently of the worker's hidden PMv2 window.
+    monitor = user.MonitorFromWindow(hwnd, 2)
+    x, y = W.UINT(), W.UINT()
+    assert monitor and shcore.GetDpiForMonitor(monitor, 0, C.byref(x), C.byref(y)) == 0
+    assert x.value == y.value and x.value > 0
+    return x.value
+
+
+def client_transform(hwnd):
+    rect = physical_client(hwnd)
+    owner = user.GetDpiForWindow(hwnd)
+    dpi = monitor_dpi(hwnd)
+    assert owner > 0
+    return rect, dpi / owner
+
+
+def screen_point(hwnd, x, y):
+    (left, top, _, _), scale = client_transform(hwnd)
+    return left + math.floor(x*scale+.5), top + math.floor(y*scale+.5)
+
+
+def park(hwnd):
+    left, top, right, bottom = physical_client(hwnd)
+    assert user.SetCursorPos(max(left, right-20), max(top, bottom-30))
+    time.sleep(.25)
+
+
+def screenshot(path, bounds):
+    dwm.DwmFlush()
+    time.sleep(.25)
+    image = ImageGrab.grab(bbox=bounds, all_screens=True).convert("RGB")
+    image.save(path)
+    return image
+
+
+def click(hwnd, local):
+    assert user.GetForegroundWindow() == hwnd, "Emacs is not foreground"
+    x, y = screen_point(hwnd, *local)
+    assert user.SetCursorPos(x, y)
+    time.sleep(.2)
+    user.mouse_event(0x0002, 0, 0, 0, 0)
+    time.sleep(.08)
+    user.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def assert_point(out, bounds):
+    wait_for(lambda: bounds[0] <= int((out / "point.txt").read_text()) < bounds[1],
+             f"Physical click missed buffer range {bounds}")
+
+
+def probe_ready(process, out):
+    if process.poll() is not None:
+        raise RuntimeError(f"Helper exited: {(out / 'helper.log').read_text()}")
+    for line in (out / "helper.log").read_text().splitlines():
+        if line.startswith("ready "):
+            return list(map(int, line.split()[1:]))
+
+
+def compare(out, before, painted, raw):
+    width, height = before.size
+    assert len(raw) == width * height * 4
+    bg, fg = before.load(), painted.load()
+    stroke = partial = incorrect = unrelated = max_error = 0
+    ink_point = None
+    for y in range(height):
+        for x in range(width):
+            i = (y*width+x)*4
+            b, g, r, a = raw[i:i+4]
+            assert max(r, g, b) <= a, "Backing surface is not premultiplied"
+            expected = tuple(round(c + v*(255-a)/255)
+                             for c, v in zip((r, g, b), bg[x,y]))
+            error = max(abs(u-v) for u, v in zip(expected, fg[x,y]))
+            if a:
+                stroke += 1
+                partial += a < 150
+                incorrect += error > 4
+                max_error = max(max_error, error)
+                if a >= 150 and ink_point is None:
+                    ink_point = (x, y)
+            else:
+                unrelated += error != 0
+    assert sum(min(p) > 160 for p in before.getdata()) > 100, "No visible parent text"
+    print(f"Win32 alpha: {stroke} stroke pixels, {partial} antialiased, "
+          f"{incorrect} blend differences, {unrelated} background changes, "
+          f"max stroke error {max_error}", flush=True)
+    assert stroke > 100 and partial > 30 and ink_point is not None
+    assert incorrect <= 8, "Incorrect desktop source-over composition"
+    assert unrelated <= 80, "Unrelated background changed"
+    return ink_point
+
+
+def assert_curve_geometry(geom, width, height, raw):
+    """Independently sample the physical cubic; the raw buffer alone is
+    not proof that the arrow is attached to the expected coordinates."""
+    sx = width / geom["clip"][2]
+    sy = height / geom["clip"][3]
+    a = geom["curve"]
+    samples = []
+    for i in range(501):
+        t = i / 500
+        u = 1-t
+        x = sx * (u**3*a[0] + 3*u*u*t*a[2] + 3*u*t*t*a[4] + t**3*a[6])
+        y = sy * (u**3*a[1] + 3*u*u*t*a[3] + 3*u*t*t*a[5] + t**3*a[7])
+        samples.append((x, y))
+    radius = math.ceil(max(sx, sy)*geom["style"][4]/2)+1
+    covered = 0
+    for x, y in samples[25:-25:5]:
+        found = any(
+            raw[(py*width+px)*4+3] > 64
+            for py in range(max(0, round(y)-radius), min(height, round(y)+radius+1))
+            for px in range(max(0, round(x)-radius), min(width, round(x)+radius+1))
+        )
+        covered += found
+    assert covered >= 85, f"Only {covered}/91 physical cubic samples touched stroke"
+    print(f"Independent physical cubic coverage: {covered}/91", flush=True)
+
+
+def window_rect(hwnd):
+    rect = W.RECT()
+    assert user.GetWindowRect(hwnd, C.byref(rect)), "GetWindowRect failed"
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def clip_rect(geom):
+    x, y, w, h = geom["clip"]
+    (left, top, right, bottom), scale = client_transform(geom["hwnd"])
+    a, b = left+math.floor(x*scale+.5), top+math.floor(y*scale+.5)
+    c, d = left+math.floor((x+w)*scale+.5), top+math.floor((y+h)*scale+.5)
+    assert a >= left and b >= top and c <= right+1 and d <= bottom+1, (
+        f"Clip exceeds physical client: {(a,b,c,d)}, client={(left,top,right,bottom)}, scale={scale}"
+    )
+    return a, b, min(c, right), min(d, bottom)
+
+
+def mouse_click(x, y):
+    assert user.SetCursorPos(x, y)
+    time.sleep(.15)
+    user.mouse_event(0x0002, 0, 0, 0, 0)
+    time.sleep(.08)
+    user.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def activate(geom):
+    hwnd = geom["hwnd"]
+    user.SetForegroundWindow(hwnd)
+    if user.GetForegroundWindow() != hwnd:
+        mouse_click(*screen_point(hwnd, *geom["source_click"]))
+    wait_for(lambda: user.GetForegroundWindow() == hwnd, "Could not restore Emacs focus")
+
+
+def matching_overlay(worker, overlay, geom):
+    if worker.poll() is not None:
+        raise RuntimeError(f"Overlay worker exited prematurely: {worker.returncode}")
+    return user.IsWindowVisible(overlay) and window_rect(overlay) == clip_rect(geom)
+
+
+def open_worker(helper, geom, out):
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "helper.log").open("wb") as log:
+        worker = subprocess.Popen(
+            [str(helper), *map(str, [geom["hwnd"], geom["pid"], *geom["clip"],
+                                    *geom["curve"], *geom["style"]]),
+             str(out / "surface.bgra")],
+            stdout=log, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    try:
+        overlay, ox, oy, ow, oh = wait_for(
+            lambda: probe_ready(worker, out), "Lifecycle worker did not become ready"
+        )
+        assert (ox, oy, ox+ow, oy+oh) == clip_rect(geom)
+        assert user.GetWindow(overlay, 4) == geom["hwnd"]
+        return worker, overlay
+    except BaseException:
+        if worker.poll() is None:
+            worker.terminate()
+            worker.wait(timeout=8)
+        raise
+
+
+def wait_retired(worker, overlay):
+    worker.wait(timeout=8)
+    assert worker.returncode == 0, f"Worker retirement returned {worker.returncode}"
+    assert not user.IsWindow(overlay), "Overlay survived owner or geometry loss"
+
+
+def fixture_command(editor, out, command):
+    (out / "ack.txt").unlink(missing_ok=True)
+    pending = out / "command.tmp"
+    pending.write_text(command, encoding="ascii")
+    pending.replace(out / "command.txt")
+
+    def done():
+        if (out / "emacs-error.txt").exists():
+            raise RuntimeError((out / "emacs-error.txt").read_text())
+        if editor.poll() is not None:
+            raise RuntimeError(f"Emacs exited during {command}: {editor.returncode}")
+        return (out / "ack.txt").read_text() == command
+
+    wait_for(done, f"Emacs did not acknowledge {command}")
+    return json.loads((out / "geometry.json").read_text())
+
+
+def open_occluder(helper, bounds, out):
+    x, y, right, bottom = bounds
+    with (out / "occluder.log").open("wb") as log:
+        process = subprocess.Popen(
+            [str(helper), "--occluder", *map(str, (x, y, right-x, bottom-y))],
+            stdout=log, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def ready():
+        if process.poll() is not None:
+            raise RuntimeError(f"Occluder exited: {(out / 'occluder.log').read_text()}")
+        for line in (out / "occluder.log").read_text().splitlines():
+            if line.startswith("occluder "):
+                return int(line.split()[1])
+
+    try:
+        hwnd = wait_for(ready, "Independent occluding window did not start")
+        assert window_rect(hwnd) == bounds
+        return process, hwnd
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=8)
+        raise
+
+
+def lifecycle(editor, helper, geom, out, before):
+    """Track the live owner without any Lisp/native drawing update."""
+    hwnd = geom["hwnd"]
+    worker = occluder_process = None
+    try:
+        lifecycle_out = out / "lifecycle"
+        worker, overlay = open_worker(helper, geom, lifecycle_out)
+        raw = (lifecycle_out / "surface.bgra").read_bytes()
+        old_bounds = clip_rect(geom)
+        old_window = window_rect(hwnd)
+        # Use an actual position change, keeping the complete frame on screen.
+        dx = min(240, user.GetSystemMetrics(0) - old_window[2] - 8)
+        dy = min(90, user.GetSystemMetrics(1) - old_window[3] - 8)
+        assert dx >= 100 and dy >= 40, "Not enough desktop space for movement test"
+        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        assert user.SetWindowPos(hwnd, None, old_window[0]+dx, old_window[1]+dy,
+                                 0, 0, 0x0015)
+        wait_for(lambda: clip_rect(geom) ==
+                 tuple(value + (dx if i % 2 == 0 else dy)
+                       for i, value in enumerate(old_bounds)),
+                 "Emacs did not move to requested coordinates")
+        wait_for(lambda: matching_overlay(worker, overlay, geom),
+                 "Overlay did not autonomously follow frame")
+        assert user.GetForegroundWindow() == hwnd
+        park(hwnd)
+        moved_bounds = clip_rect(geom)
+        moved = screenshot(lifecycle_out / "moved.png", moved_bounds)
+        ix, iy = compare(lifecycle_out, before, moved, raw)
+        print(f"Win32 autonomous move: {old_bounds} -> {moved_bounds}", flush=True)
+
+        # Real parent invalidation must not erase or misplace the popup.
+        assert user.RedrawWindow(hwnd, None, None, 0x0001 | 0x0080 | 0x0100)
+        redrawn = screenshot(lifecycle_out / "redrawn.png", moved_bounds)
+        compare(lifecycle_out, before, redrawn, raw)
+        click(hwnd, geom["target_click"])
+        assert_point(out, geom["target"])
+        click(hwnd, geom["source_click"])
+        assert_point(out, geom["source"])
+        park(hwnd)
+
+        # Another process owns this opaque popup. It covers the actual
+        # stroke and takes foreground focus; no simulated focus event.
+        sx, sy, _, _ = moved_bounds
+        occlusion = (sx+ix-20, sy+iy-20, sx+ix+200, sy+iy+150)
+        occluder_process, other = open_occluder(helper, occlusion, lifecycle_out)
+        mouse_click(occlusion[0]+10, occlusion[1]+10)
+        wait_for(lambda: user.GetForegroundWindow() == other,
+                 "Independent window did not gain focus")
+        wait_for(lambda: not user.IsWindowVisible(overlay), "Overlay remained visible over other app")
+        assert worker.poll() is None, "Focus loss incorrectly retired helper"
+        assert user.GetAncestor(user.WindowFromPoint(W.POINT(sx+ix, sy+iy)), 2) == other
+        covered = screenshot(lifecycle_out / "occluded.png", occlusion)
+        # The whole opaque window, including the formerly painted pixel.
+        assert sum(pixel != (93, 37, 113) for pixel in covered.getdata()) <= 80, (
+            "Overlay or other damage appeared on the occluding window"
+        )
+        assert user.PostMessageW(other, 0x0010, 0, 0)
+        occluder_process.wait(timeout=8)
+        assert occluder_process.returncode == 0
+        activate(geom)
+        click(hwnd, geom["source_click"])
+        assert_point(out, geom["source"])
+        park(hwnd)
+        wait_for(lambda: matching_overlay(worker, overlay, geom),
+                 "Overlay did not restore on foreground return")
+        compare(lifecycle_out, before, screenshot(lifecycle_out / "focus-returned.png",
+                                                  moved_bounds), raw)
+        print("Win32 independent occlusion and foreground recovery passed", flush=True)
+
+        # Windows may hide an owned popup automatically on minimize;
+        # the worker must remain alive and restore its original geometry.
+        user.ShowWindowAsync(hwnd, 6)  # SW_MINIMIZE
+        wait_for(lambda: user.IsIconic(hwnd), "Frame did not minimize")
+        wait_for(lambda: not user.IsWindowVisible(overlay), "Minimized owner left overlay visible")
+        assert worker.poll() is None
+        screenshot(lifecycle_out / "minimized.png",
+                   (0, 0, user.GetSystemMetrics(0), user.GetSystemMetrics(1)))
+        user.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+        wait_for(lambda: not user.IsIconic(hwnd) and user.IsWindowVisible(hwnd),
+                 "Frame did not restore")
+        activate(geom)
+        park(hwnd)
+        wait_for(lambda: matching_overlay(worker, overlay, geom),
+                 "Overlay did not restore after minimize")
+        compare(lifecycle_out, before, screenshot(lifecycle_out / "restored.png",
+                                                  clip_rect(geom)), raw)
+        print("Win32 minimize/restore passed without helper restart", flush=True)
+
+        # Return to the original position to leave room for a larger frame.
+        assert user.SetWindowPos(hwnd, None, old_window[0], old_window[1], 0, 0, 0x0015)
+        wait_for(lambda: matching_overlay(worker, overlay, geom),
+                 "Overlay did not follow second move")
+        assert user.SetWindowPos(hwnd, None, 0, 0,
+                                 old_window[2]-old_window[0]+80,
+                                 old_window[3]-old_window[1]+48,
+                                 0x0016)  # NOMOVE | NOZORDER | NOACTIVATE
+        wait_retired(worker, overlay)
+        assert "retired: client size changed" in (lifecycle_out / "helper.log").read_text()
+        assert editor.poll() is None and user.IsWindow(hwnd)
+        resized = fixture_command(editor, out, "geometry")
+        assert resized["hwnd"] == hwnd and resized["clip"][2:] != geom["clip"][2:]
+        print("Win32 resize retired stale geometry; fresh clip:", resized["clip"], flush=True)
+
+        # Fresh Lisp geometry may attach a new helper to the resized owner.
+        activate(resized)
+        click(hwnd, resized["source_click"])
+        assert_point(out, resized["source"])
+        park(hwnd)
+        rebound_out = out / "rebound"
+        rebound_out.mkdir(exist_ok=True)
+        resized_before = screenshot(rebound_out / "before.png", clip_rect(resized))
+        worker, overlay = open_worker(helper, resized, rebound_out)
+        compare(rebound_out, resized_before,
+                screenshot(rebound_out / "overlay.png", clip_rect(resized)),
+                (rebound_out / "surface.bgra").read_bytes())
+        print("Win32 fresh geometry reattachment passed", flush=True)
+
+        # Replace the actual bound Emacs frame while keeping the same PID.
+        replacement = fixture_command(editor, out, "replace-frame")
+        wait_retired(worker, overlay)
+        assert editor.poll() is None and not user.IsWindow(hwnd)
+        assert replacement["pid"] == geom["pid"] and replacement["hwnd"] != hwnd
+        print("Win32 owning frame destruction passed with Emacs still alive", flush=True)
+
+        # Finally terminate only the dedicated test Emacs. The worker
+        # owns a process handle and must disappear without Lisp cleanup.
+        activate(replacement)
+        worker, overlay = open_worker(helper, replacement, out / "owner-exit")
+        editor.terminate()
+        editor.wait(timeout=8)
+        wait_retired(worker, overlay)
+        assert not user.IsWindow(replacement["hwnd"])
+        print("Win32 owner process exit retired the native window independently", flush=True)
+    finally:
+        for process in (occluder_process, worker):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=8)
+
+
+def live_dpi_transition(editor, helper, dpi_lab, original, out):
+    """Change real desktop DPI while one Emacs frame remains alive.
+
+    This exercises stale-raster retirement and fresh attachment, not the
+    future installed renderer's automatic recovery or two-monitor moves.
+    Only the disposable CI desktop can run the scale setter.
+    """
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    hwnd, pid = original["hwnd"], original["pid"]
+    worker = None
+    overlay = None
+    root = out / "live-dpi"
+    root.mkdir(exist_ok=True)
+    try:
+        for index, percent in enumerate((150, 125, 150)):
+            stage = root / f"{index}-{percent}"
+            stage.mkdir(exist_ok=True)
+            if index:
+                assert worker.poll() is None and user.IsWindowVisible(overlay), (
+                    "Expected an active native raster before changing DPI"
+                )
+                old_overlay = overlay
+                old_stage = root / f"{index-1}-{(150, 125, 150)[index-1]}"
+                subprocess.run([str(dpi_lab), "set", str(percent)], check=True)
+                wait_retired(worker, old_overlay)
+                old_log = (old_stage / "helper.log").read_text()
+                assert any(reason in old_log for reason in (
+                    "retired: overlay DPI changed",
+                    "retired: DPI or monitor changed",
+                    "retired: client size changed",
+                    "retired: client geometry unavailable",
+                )), f"Old raster did not report geometry invalidation: {old_log}"
+                assert editor.poll() is None and user.IsWindow(hwnd)
+                print(f"Win32 live DPI change to {percent}% retired old raster", flush=True)
+                # Let the real WM_DPICHANGED/DWM transition reach Emacs.
+                # The next native HWND must independently report the new DPI.
+                wait_for(lambda: monitor_dpi(hwnd) == 96*percent//100,
+                         "Monitor DPI did not reach requested scale")
+                time.sleep(.5)
+            geom = fixture_command(editor, out, "geometry")
+            assert (geom["hwnd"], geom["pid"]) == (hwnd, pid), (
+                "DPI transition replaced the original Emacs frame or process"
+            )
+            activate(geom)
+            click(hwnd, geom["target_click"])
+            assert_point(out, geom["target"])
+            click(hwnd, geom["source_click"])
+            assert_point(out, geom["source"])
+            park(hwnd)
+            print(f"Live DPI geometry: {geom}, physical client={physical_client(hwnd)}, "
+                  f"owner DPI={user.GetDpiForWindow(hwnd)}, monitor DPI={monitor_dpi(hwnd)}",
+                  flush=True)
+            bounds = clip_rect(geom)
+            sx, sy, right, bottom = bounds
+            w, h = right-sx, bottom-sy
+            assert 0 <= sx < right <= user.GetSystemMetrics(0)
+            assert 0 <= sy < bottom <= user.GetSystemMetrics(1)
+            before = screenshot(stage / "before.png", bounds)
+            (stage / "geometry.json").write_text(json.dumps(geom), encoding="utf-8")
+            worker, overlay = open_worker(helper, geom, stage)
+            actual_dpi = user.GetDpiForWindow(overlay)
+            owner_dpi = user.GetDpiForWindow(hwnd)
+            assert actual_dpi == 96*percent//100 and owner_dpi > 0, (
+                f"Requested {percent}%, native DPI owner={owner_dpi}, overlay={actual_dpi}"
+            )
+            # Independently check the DPI ratio, allowing endpoint rounding.
+            # A system-aware Emacs can keep its original DPI while DWM
+            # scales its physical client area on a changed desktop.
+            ratio = actual_dpi / owner_dpi
+            logical_w, logical_h = geom["clip"][2:]
+            assert abs(w-logical_w*ratio) <= 2 and abs(h-logical_h*ratio) <= 2, (
+                f"Unexpected owner-to-physical mapping: {logical_w}x{logical_h}, "
+                f"{w}x{h}, DPI {owner_dpi}->{actual_dpi}"
+            )
+            raw = (stage / "surface.bgra").read_bytes()
+            ix, iy = compare(stage, before, screenshot(stage / "overlay.png", bounds), raw)
+            assert_curve_geometry(geom, w, h, raw)
+            hit = user.WindowFromPoint(W.POINT(sx+ix, sy+iy))
+            assert user.GetAncestor(hit, 2) == hwnd, "Scaled stroke intercepts input"
+            click(hwnd, geom["target_click"])
+            assert_point(out, geom["target"])
+            click(hwnd, geom["source_click"])
+            assert_point(out, geom["source"])
+            park(hwnd)
+            assert user.GetForegroundWindow() == hwnd
+            print(f"Win32 live DPI {percent}%: same HWND={hwnd}, PID={pid}, "
+                  f"owner={owner_dpi}, overlay={actual_dpi}, "
+                  f"logical={logical_w}x{logical_h}, physical={w}x{h}", flush=True)
+        assert user.PostMessageW(overlay, 0x0010, 0, 0)
+        wait_retired(worker, overlay)
+        after = screenshot(stage / "after.png", bounds)
+        remaining = sum(a != b for a, b in zip(before.getdata(), after.getdata()))
+        assert remaining <= 80, f"Live DPI test left {remaining} residual pixels"
+        print("Win32 live 150% -> 125% -> 150% reattachment passed on same frame", flush=True)
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+            worker.wait(timeout=8)
+
+
+def main(emacs, helper, out):
+    out.mkdir(parents=True, exist_ok=True)
+    # A real GUI desktop is required; a session-zero or locked runner
+    # must fail, not silently substitute an offscreen bitmap test.
+    assert user.SetProcessDpiAwarenessContext(C.c_void_p(-4)), "Cannot set PMv2 DPI context"
+    print("Screen:", user.GetSystemMetrics(0), user.GetSystemMetrics(1), flush=True)
+    expected_scale = int(os.environ.get("QUIVER_PROBE_SCALE", "100"))
+    expected_dpi = expected_scale * 96 // 100
+    env = dict(os.environ, QUIVER_PROBE_OUTPUT=str(out))
+    with (out / "emacs.log").open("wb") as log:
+        editor = subprocess.Popen(
+            [str(emacs), "-Q", "-L", ".", "-l", "dev/windows/fixture.el"],
+            env=env, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        worker = None
+        try:
+            geometry_path = out / "geometry.json"
+            def geometry_ready():
+                if (out / "emacs-error.txt").exists():
+                    raise RuntimeError((out / "emacs-error.txt").read_text())
+                if editor.poll() is not None:
+                    raise RuntimeError(f"Emacs exited with {editor.returncode}")
+                return json.loads(geometry_path.read_text())
+            geom = wait_for(geometry_ready, "Native Emacs fixture did not start", 45)
+            hwnd = geom["hwnd"]
+            assert user.IsWindow(hwnd), "Fixture did not supply real HWND"
+            assert user.GetDpiForWindow(hwnd) > 0, "Invalid owner DPI"
+            user.SetForegroundWindow(hwnd)
+            wait_for(lambda: user.GetForegroundWindow() == hwnd,
+                     "No active interactive Emacs desktop")
+            bounds = clip_rect(geom)
+            sx, sy, right, bottom = bounds
+            w, h = right-sx, bottom-sy
+            assert sx >= 0 and sy >= 0 and right <= user.GetSystemMetrics(0) and bottom <= user.GetSystemMetrics(1), "Fixture is outside the physical desktop"
+            print("Frame geometry:", geom, "capture:", bounds, flush=True)
+            click(hwnd, geom["target_click"])
+            assert_point(out, geom["target"])
+            click(hwnd, geom["source_click"])
+            assert_point(out, geom["source"])
+            park(hwnd)
+            before = screenshot(out / "before.png", bounds)
+            raw = out / "surface.bgra"
+            with (out / "helper.log").open("wb") as helper_log:
+                worker = subprocess.Popen(
+                    [str(helper), *map(str, [hwnd, geom["pid"], *geom["clip"],
+                                             *geom["curve"], *geom["style"]]), str(raw)],
+                    stdout=helper_log, stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                overlay, ox, oy, ow, oh = wait_for(
+                    lambda: probe_ready(worker, out), "Layered window did not become ready"
+                )
+                assert (ox, oy, ow, oh) == (sx, sy, w, h), "Layered window offset"
+                assert user.GetWindow(overlay, 4) == hwnd, "Wrong popup owner"
+                exstyle = user.GetWindowLongW(overlay, -20)
+                assert exstyle & 0x00080000 and exstyle & 0x00000020
+                assert exstyle & 0x08000000 and not exstyle & 0x00000008
+                assert user.IsWindowVisible(overlay)
+                assert user.GetForegroundWindow() == hwnd, "Overlay stole activation"
+                actual_dpi = user.GetDpiForWindow(overlay)
+                assert actual_dpi == expected_dpi, f"Desktop DPI {actual_dpi}, expected {expected_dpi}"
+                print(f"Win32 real DPI: owner={user.GetDpiForWindow(hwnd)}, overlay={actual_dpi}, logical={geom['clip'][2:]}, physical={w}x{h}", flush=True)
+                painted = screenshot(out / "overlay.png", bounds)
+                pixels = raw.read_bytes()
+                ix, iy = compare(out, before, painted, pixels)
+                assert_curve_geometry(geom, w, h, pixels)
+                # Hit-test a genuinely painted (nonzero alpha) point as
+                # well as clicking the real target token through the popup.
+                hit = user.WindowFromPoint(W.POINT(sx+ix, sy+iy))
+                assert user.GetAncestor(hit, 2) == hwnd, "Stroke intercepts hit testing"
+                click(hwnd, geom["target_click"])
+                assert_point(out, geom["target"])
+                click(hwnd, geom["source_click"])
+                assert_point(out, geom["source"])
+                park(hwnd)
+                assert user.PostMessageW(overlay, 0x0010, 0, 0), "Could not close popup"
+                worker.wait(timeout=8)
+                assert worker.returncode == 0
+                assert not user.IsWindow(overlay), "Native window survived clear"
+                after = screenshot(out / "after.png", bounds)
+                remaining = sum(a != b for a,b in zip(before.getdata(), after.getdata()))
+                assert remaining <= 80, f"Clear left {remaining} changed pixels"
+                print(f"Real Win32 layered-window probe passed: {remaining} after clear", flush=True)
+            if expected_scale == 100:
+                lifecycle(editor, helper, geom, out, before)
+            else:
+                print(f"Win32 real {expected_scale}% static rendering and click-through passed", flush=True)
+                if expected_scale == 150 and os.environ.get("QUIVER_PROBE_DPI_LAB"):
+                    live_dpi_transition(editor, helper,
+                                        Path(os.environ["QUIVER_PROBE_DPI_LAB"]),
+                                        geom, out)
+        finally:
+            if worker is not None and worker.poll() is None:
+                worker.terminate()
+                worker.wait(timeout=8)
+            if editor.poll() is None:
+                editor.terminate()
+                editor.wait(timeout=8)
+
+
+if __name__ == "__main__":
+    main(*(Path(x).resolve() for x in sys.argv[1:]))

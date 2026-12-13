@@ -1,0 +1,155 @@
+;;; fixture.el --- Native Win32 GUI probe fixture -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
+(require 'quiver)
+(require 'json)
+
+(defvar quiver-win32-output (getenv "QUIVER_PROBE_OUTPUT"))
+(defvar quiver-win32-buffer nil)
+(defvar quiver-win32-point nil)
+(defvar quiver-win32-frame nil)
+(defvar quiver-win32-source nil)
+(defvar quiver-win32-target nil)
+
+(defun quiver-win32-write (name content)
+  "Write CONTENT atomically to NAME in the private test directory."
+  (let* ((file (expand-file-name name quiver-win32-output))
+         (temporary (concat file ".tmp"))
+         (coding-system-for-write 'utf-8-unix))
+    (with-temp-file temporary (insert content))
+    (rename-file temporary file t)))
+
+(defun quiver-win32-report-point ()
+  "Report the actual editing point after a physical mouse click."
+  (when (buffer-live-p quiver-win32-buffer)
+    (let ((position (with-current-buffer quiver-win32-buffer (point))))
+      (unless (equal position quiver-win32-point)
+        ;; On Windows an open reader may temporarily prevent rename-file.
+        ;; Retry on the next timer tick; acknowledge only a published value.
+        (condition-case nil
+            (progn
+              (quiver-win32-write "point.txt" (number-to-string position))
+              (setq quiver-win32-point position))
+          (file-error nil))))))
+
+(defun quiver-win32-click-coordinate (range window edges)
+  (let ((rect (quiver--range-rect range window
+                                  (- (nth 2 edges) (nth 0 edges))
+                                  (- (nth 3 edges) (nth 1 edges)))))
+    (unless rect (error "Endpoint is not visible"))
+    (vector (+ (nth 0 edges) (floor (+ (car rect) 2)))
+            (+ (nth 1 edges) (floor (/ (+ (nth 1 rect) (nth 3 rect)) 2))))))
+
+(defun quiver-win32-emit-geometry ()
+  "Write fresh shared geometry for the current probe frame."
+  (with-selected-frame quiver-win32-frame
+    (redisplay t)
+    (let* ((window (frame-selected-window quiver-win32-frame))
+           (edges (window-inside-pixel-edges window))
+           (width (- (nth 2 edges) (nth 0 edges)))
+           (height (- (nth 3 edges) (nth 1 edges)))
+           (source-range (quiver--make-range quiver-win32-source quiver-win32-buffer))
+           (target-range (quiver--make-range quiver-win32-target quiver-win32-buffer)))
+      (unwind-protect
+          (let* ((rect (quiver--range-rect source-range window width height))
+                 (curves (quiver--route-curves
+                          rect (quiver--visible-target-rects
+                                (list target-range) window width height)
+                          width height 1)))
+            (unless (= (length curves) 1) (error "Expected one visible arrow"))
+            (quiver-win32-report-point)
+            (quiver-win32-write
+             "geometry.json"
+             (json-serialize
+              (list :hwnd (string-to-number (frame-parameter quiver-win32-frame 'window-id))
+                    :pid (emacs-pid) :version emacs-version
+                    :clip (vector (nth 0 edges) (nth 1 edges) width height)
+                    :curve (car curves) :style (quiver--style quiver-win32-frame)
+                    :source (vector (car quiver-win32-source) (cdr quiver-win32-source))
+                    :target (vector (car quiver-win32-target) (cdr quiver-win32-target))
+                    :source_click (quiver-win32-click-coordinate source-range window edges)
+                    :target_click (quiver-win32-click-coordinate target-range window edges)))))
+        (quiver--free-range source-range)
+        (quiver--free-range target-range)))))
+
+(defun quiver-win32-replace-frame ()
+  "Destroy the owning frame while leaving its Emacs process alive."
+  (let* ((old quiver-win32-frame)
+         (new (make-frame
+               '((name . "Quiver Win32 replacement") (title . "Quiver Win32 replacement")
+                 (left . 50) (top . 50) (width . 76) (height . 24)
+                 (menu-bar-lines . 0) (tool-bar-lines . 0) (tab-bar-lines . 0)
+                 (vertical-scroll-bars . nil) (horizontal-scroll-bars . nil)
+                 (cursor-type . nil) (background-color . "#20242c")
+                 (foreground-color . "#eeeeee")))))
+    (setq quiver-win32-frame new)
+    (set-window-buffer (frame-selected-window new) quiver-win32-buffer)
+    (set-face-foreground 'quiver-stroke "#00ffff" new)
+    (select-frame-set-input-focus new)
+    (delete-frame old)
+    (quiver-win32-emit-geometry)))
+
+(defun quiver-win32-poll-command ()
+  "Handle a fixed test command, never arbitrary Lisp from the harness."
+  (let ((file (expand-file-name "command.txt" quiver-win32-output)))
+    (when (file-exists-p file)
+      (condition-case err
+          (let ((command (with-temp-buffer
+                           (insert-file-contents file)
+                           (string-trim (buffer-string)))))
+            (delete-file file)
+            (pcase command
+              ("geometry" (quiver-win32-emit-geometry))
+              ("replace-frame" (quiver-win32-replace-frame))
+              (_ (error "Unknown fixture command: %s" command)))
+            (quiver-win32-write "ack.txt" command))
+        (error
+         (quiver-win32-write "emacs-error.txt" (error-message-string err))
+         (kill-emacs 1))))))
+
+(defun quiver-win32-start ()
+  "Prepare a real native Emacs buffer and record shared arrow geometry."
+  (condition-case err
+      (progn
+        (unless (and (eq window-system 'w32) (display-graphic-p)
+                     (equal emacs-version "30.2"))
+          (error "Expected native Windows Emacs 30.2"))
+        (modify-frame-parameters
+         nil '((name . "Quiver Win32 fixture") (title . "Quiver Win32 fixture")
+               (left . 50) (top . 50) (width . 76) (height . 24)
+               (menu-bar-lines . 0) (tool-bar-lines . 0) (tab-bar-lines . 0)
+               (vertical-scroll-bars . nil) (horizontal-scroll-bars . nil)
+               (cursor-type . nil) (background-color . "#20242c")
+               (foreground-color . "#eeeeee")))
+        (when (> (string-to-number (or (getenv "QUIVER_PROBE_SCALE") "100")) 100)
+          (set-frame-size nil 58 20))
+        (set-face-foreground 'quiver-stroke "#00ffff")
+        (setq quiver-win32-buffer (get-buffer-create "*Quiver Win32 fixture*")
+              quiver-line-width 3.0 quiver-opacity 0.65)
+        (switch-to-buffer quiver-win32-buffer)
+        (delete-other-windows)
+        (erase-buffer)
+        (setq-local mode-line-format nil cursor-type nil)
+        (insert "Native Win32: layered arrow probe\n\n    ")
+        (let ((begin (point)))
+          (insert "alpha")
+          (setq quiver-win32-source (cons begin (point))))
+        (insert "     [parent text remains visible]\n\n"
+                "       text under the curve\n\n                   ")
+        (let ((begin (point)))
+          (insert "beta")
+          (setq quiver-win32-target (cons begin (point))))
+        (insert "     <-- physical click target\n\n"
+                "This fixture uses Quiver's shared routing.")
+        (goto-char (point-min))
+        (set-buffer-modified-p nil)
+        (setq quiver-win32-frame (selected-frame))
+        (select-frame-set-input-focus quiver-win32-frame)
+        (redisplay t)
+        (quiver-win32-emit-geometry)
+        (run-at-time .1 .1 #'quiver-win32-poll-command)
+        (run-at-time .1 .1 #'quiver-win32-report-point))
+    (error
+     (quiver-win32-write "emacs-error.txt" (error-message-string err))
+     (kill-emacs 1))))
+
+(run-at-time 2 nil #'quiver-win32-start)

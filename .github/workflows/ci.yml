@@ -300,3 +300,47 @@ jobs:
           name: wayland-${{ matrix.artifact }}-evidence
           path: ${{ runner.temp }}/quiver-scaling/
           if-no-files-found: ignore
+
+  windows-gui:
+    name: Win32 / native layered-window probe (Emacs 30.2)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build helper and test real Windows Emacs
+        shell: pwsh
+        run: |
+          ./dev/windows/run-gui.ps1 -OutputDirectory "$env:RUNNER_TEMP/quiver-win32"
+      - name: Save Windows GUI evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: win32-probe-evidence
+          path: ${{ runner.temp }}/quiver-win32/
+          if-no-files-found: ignore
+
+  windows-scaling:
+    name: Win32 / real ${{ matrix.scale }}% scaling (Emacs 30.2)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [125, 150]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exercise actual scaled desktop
+        shell: pwsh
+        run: |
+          ./dev/windows/run-gui.ps1 -OutputDirectory "$env:RUNNER_TEMP/quiver-win32" -ScalePercent ${{ matrix.scale }} -ConfigureDpi
+      - name: Save Windows scaling evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: win32-${{ matrix.scale }}-evidence
+          path: ${{ runner.temp }}/quiver-win32/
+          if-no-files-found: ignore
