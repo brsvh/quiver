@@ -97,7 +97,8 @@ protocol is unchanged and a restart is not required for the executable.
 The selected-window default and existing provider hooks are unchanged.
 
 **Upgrading from 0.5.x:** the NS, X11 and PGTK native module interfaces
-are unchanged in 0.6.0. On Windows, rebuild the helper for the new
+are unchanged in 0.6.0. On macOS, rebuild the module and restart Emacs
+for the autorelease-pool stability correction. On Windows, rebuild the helper for the new
 version 2 application-focus protocol before enabling visible-frame scope.
 Clear active arrows before rebuilding. A version 1 Windows helper still
 works with the default selected-frame policy. Use `M-x quiver-build-native`;

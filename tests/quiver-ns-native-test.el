@@ -27,3 +27,35 @@
           (should-not (plist-get (quiver-native-state b) :bound)))
       (quiver-native-clear a)
       (quiver-native-clear b))))
+
+(ert-deftest quiver-ns-native-state-survives-lisp-reentry ()
+  ;; The native state function constructs its Lisp result with 'list'.
+  ;; Exercise that real API boundary with a callback that allocates,
+  ;; collects garbage and services pending input. The standalone native
+  ;; layer test additionally rotates the mock host's actual Cocoa pool.
+  (let ((handle (quiver-native-create))
+        (original-list (symbol-function 'list))
+        (entered 0)
+        (inside nil))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'list)
+                     (lambda (&rest items)
+                       (when (and (not inside)
+                                  (eq (car items) :bound)
+                                  (eq (nth 2 items) :attached))
+                         (setq inside t)
+                         (unwind-protect
+                             (progn
+                               (cl-incf entered)
+                               (garbage-collect)
+                               (accept-process-output nil .001))
+                           (setq inside nil)))
+                       (apply original-list items))))
+            (dotimes (_ 8)
+              (let ((state (quiver-native-state handle)))
+                (should-not (plist-get state :bound))
+                (should-not (plist-get state :attached))
+                (should (= 0 (plist-get state :curves))))))
+          (should (= entered 8)))
+      (quiver-native-clear handle))))

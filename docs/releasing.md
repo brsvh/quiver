@@ -74,6 +74,25 @@ replace the definition's view: the arrow must disappear, and returning
 the visible document must restore it. Quit the demo without saving any
 fixture edits.
 
+### NS event-loop stability gate
+
+A maintainer's Emacs 31.1/macOS 15.8.3 crash report identified an
+Objective-C `AutoreleasePoolPage::badPop` abort in Quiver's
+`module_state` during the geometry timer callback. The NS host
+can drain/recreate its outer pool while processing input; a module
+must not hold its own nested pool across host API calls. Native
+operations now use the host's autorelease pool and return scalar
+state snapshots or copied UTF-8 bytes. The native smoke additionally
+rotates a mock host's actual autorelease pool during state encoding.
+
+After rebuilding, launch a fresh graphical Emacs using
+`make cross-file-demo`. With the drawing active, exercise normal
+clicks, F8, screenshot shortcuts, Mission Control, focus switching
+and leaving the editor idle through geometry timer callbacks.
+Repeat the graphical NS smoke. Neither the synthetic pool regression
+nor a successful arrow alone proves that the original intermittent
+desktop crash is resolved; verify that there is no new native abort.
+
 The graphical checks are not inferred from headless CI. The native layer and ABI tests alone do not validate the desktop. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md) and the [Wayland lab](wayland-development.md). On Windows use
 `M-x quiver-build-native` or `build-windows.ps1` with the Visual C++
 x64 build tools and run the GUI checks described in the

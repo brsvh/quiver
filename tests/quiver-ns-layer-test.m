@@ -110,6 +110,117 @@ static void check_pair(bool flipped)
     CGPathRelease(original_path);
 }
 
+/* Model the host's outer-pool rotation without starting a WindowServer
+ * session. These are Clang's ARC pool runtime entry points, used ONLY by
+ * this standalone test harness to represent an independently managed
+ * host pool. The production module does not call them.
+ *
+ * The old module_state kept its own nested pool open across env->funcall.
+ * Rotating the host pool during that callback invalidates the nested
+ * token. The corrected module must survive repeated rotations and
+ * return its complete scalar snapshot on every call. */
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
+static void *host_pool;
+static void *mock_handle;
+static int mock_token;
+static unsigned pool_rotations, float_count, integer_count, list_count;
+
+static void rotate_host_pool(void)
+{
+    objc_autoreleasePoolPop(host_pool);
+    host_pool = objc_autoreleasePoolPush();
+    ++pool_rotations;
+}
+
+static enum emacs_funcall_exit mock_pending(emacs_env *env)
+{
+    (void)env;
+    return emacs_funcall_exit_return;
+}
+
+static void (*mock_finalizer(emacs_env *env, emacs_value value))(void *)
+{
+    (void)env;
+    CHECK(value == (emacs_value)&mock_token);
+    return finalize_surface;
+}
+
+static void *mock_user_ptr(emacs_env *env, emacs_value value)
+{
+    (void)env;
+    CHECK(value == (emacs_value)&mock_token);
+    return mock_handle;
+}
+
+static emacs_value mock_intern(emacs_env *env, const char *name)
+{
+    (void)env;
+    CHECK(name && *name);
+    return (emacs_value)&mock_token;
+}
+
+static emacs_value mock_float(emacs_env *env, double value)
+{
+    (void)env;
+    CHECK(value == 0); // The fixture handle is deliberately unbound.
+    ++float_count;
+    // Allocation can be an event/GC boundary too.
+    if (float_count == 1) rotate_host_pool();
+    return (emacs_value)&mock_token;
+}
+
+static emacs_value mock_integer(emacs_env *env, intmax_t value)
+{
+    (void)env;
+    CHECK(value == 0);
+    ++integer_count;
+    return (emacs_value)&mock_token;
+}
+
+static emacs_value mock_list(emacs_env *env, emacs_value fn,
+                             ptrdiff_t nargs, emacs_value *args)
+{
+    (void)env;
+    CHECK(fn == (emacs_value)&mock_token);
+    CHECK(nargs == 30);
+    for (ptrdiff_t i = 0; i < nargs; ++i)
+        CHECK(args[i] == (emacs_value)&mock_token);
+    ++list_count;
+    rotate_host_pool();
+    return (emacs_value)&mock_token;
+}
+
+static void check_host_pool_rotation(void)
+{
+    // No lexically nested pool encloses this function. The fake host
+    // owns the sole pool token and replaces it during the module call.
+    host_pool = objc_autoreleasePoolPush();
+    mock_handle = (__bridge_retained void *)[[QuiverSurface alloc] init];
+    emacs_env env = {
+        .size = sizeof(env),
+        .non_local_exit_check = mock_pending,
+        .get_user_finalizer = mock_finalizer,
+        .get_user_ptr = mock_user_ptr,
+        .intern = mock_intern,
+        .make_float = mock_float,
+        .make_integer = mock_integer,
+        .funcall = mock_list
+    };
+    emacs_value args[] = {(emacs_value)&mock_token};
+    for (unsigned i = 0; i < 128; ++i) {
+        float_count = integer_count = list_count = 0;
+        CHECK(module_state(&env, 1, args, NULL) == args[0]);
+        CHECK(float_count == 11 && integer_count == 1 && list_count == 1);
+    }
+    CHECK(pool_rotations == 256);
+    finalize_surface(mock_handle);
+    mock_handle = NULL;
+    objc_autoreleasePoolPop(host_pool);
+    host_pool = NULL;
+    puts("NS module state survived 256 independent host autorelease-pool rotations");
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -127,5 +238,6 @@ int main(void)
         CHECK(s->view == nil);
         puts("NS CoreAnimation independent layer trees, clipping, cache, scale, replacement and cleanup passed");
     }
+    check_host_pool_rotation();
     return 0;
 }
