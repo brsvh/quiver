@@ -76,3 +76,22 @@ existing scales, verifies both against the reference raster, clicks both
 splits, changes one instance's style without updating the other, and clears
 one without affecting its sibling. Public automatic activation remains
 selected-window-only until the other backends and controller policy migrate.
+
+### Linux X11 backend migration
+
+The binary X11 module now owns resources through opaque per-session native
+handles. The alpha factory owns a separate worker and binary child for each
+session; a worker failure can only fall back to its own child. Root-sibling
+tracking accepts a contiguous overlay group for the actual WM owner so
+simultaneous helpers do not continuously restack one another. The X11 GUI
+lab exercises binary, composited binary, alpha, and compositor-free alpha
+fallback with two independent splits. The native module must be rebuilt and
+Emacs restarted after updating from the old singleton ABI. Public automatic
+activation still targets only the selected window.
+
+The binary X11/Picom split test exposed a parent-composition defect that
+conditional stacking and explicit parent damage did not reliably repair.
+The composited path now shares the root-sibling helper in either binary
+or alpha mode. The solid mode preserves the existing binary coverage
+threshold, and a shaped child remains available without the helper or
+compositor. This changes native placement, not the user's stroke mode.

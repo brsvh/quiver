@@ -9,6 +9,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/shape.h>
 #include <X11/extensions/Xrender.h>
@@ -55,14 +56,14 @@ typedef struct {
 typedef struct {
     Display *dpy;
     Window parent, root, surface, cm_owner;
-    Atom cm_atom;
+    Atom cm_atom, group_atom;
     Colormap colormap;
     Visual *visual;
     int screen;
     Snapshot snapshot;
     Draw draw;
     int xerror;
-    bool surface_mapped;
+    bool surface_mapped, binary;
 } State;
 
 static State state;
@@ -258,6 +259,31 @@ static bool subscribe(const Snapshot *s)
     return sync_ok();
 }
 
+/* Overlays of the same real WM owner occupy one contiguous stacking
+ * group.  Requiring every surface to be immediately above the owner
+ * makes two helpers endlessly restack each other.  Only skip tagged,
+ * override-redirect, input-output siblings belonging to this owner;
+ * an unrelated covering window still ends the group. */
+static bool group_member(Window candidate, Window owner)
+{
+    XWindowAttributes attrs;
+    if (!XGetWindowAttributes(state.dpy, candidate, &attrs) ||
+        !attrs.override_redirect || attrs.class != InputOutput)
+        return false;
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0, remaining = 0;
+    unsigned char *value = NULL;
+    int result = XGetWindowProperty(state.dpy, candidate, state.group_atom,
+                                    0, 1, False, XA_WINDOW, &type, &format,
+                                    &count, &remaining, &value);
+    bool ok = result == Success && type == XA_WINDOW && format == 32 &&
+        count == 1 && remaining == 0 && value &&
+        *(unsigned long *)value == owner;
+    if (value) XFree(value);
+    return ok;
+}
+
 static bool adjacent(Window owner)
 {
     Window root, parent, *children = NULL;
@@ -265,9 +291,14 @@ static bool adjacent(Window owner)
     if (!XQueryTree(state.dpy, state.root, &root, &parent, &children, &n))
         return false;
     bool ok = false;
-    for (unsigned int i = 0; i+1 < n; ++i)
-        if (children[i] == owner && children[i+1] == state.surface)
-            ok = true;
+    for (unsigned int i = 0; i < n; ++i) {
+        if (children[i] != owner) continue;
+        for (unsigned int j = i+1; j < n; ++j) {
+            if (children[j] == state.surface) { ok = true; break; }
+            if (!group_member(children[j], owner)) break;
+        }
+        break;
+    }
     if (children) XFree(children);
     return ok;
 }
@@ -384,7 +415,10 @@ static Pixmap rasterize(const Draw *d)
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr,d->style[0],d->style[1],d->style[2],d->style[3]);
+    if (state.binary)
+        cairo_set_source_rgba(cr, 1, 1, 1, 1);
+    else
+        cairo_set_source_rgba(cr,d->style[0],d->style[1],d->style[2],d->style[3]);
     cairo_set_line_width(cr,d->style[4]);
     cairo_set_line_cap(cr,CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr,CAIRO_LINE_JOIN_ROUND);
@@ -395,6 +429,24 @@ static Pixmap rasterize(const Draw *d)
     cairo_surface_flush(image);
     Pixmap pixmap=None;
     if (ok && cairo_surface_status(image)==CAIRO_STATUS_SUCCESS) {
+        if (state.binary) {
+            /* Preserve the shaped child's binary coverage threshold and
+               solid color for every nonzero opacity. Use an independently
+               composited root sibling so parent paints cannot blacken
+               the stroke. Every output pixel has alpha zero or 255. */
+            uint32_t pixel = UINT32_C(0xff000000) |
+                ((uint32_t)llround(d->style[0] * 255) << 16) |
+                ((uint32_t)llround(d->style[1] * 255) << 8) |
+                (uint32_t)llround(d->style[2] * 255);
+            unsigned char *data = cairo_image_surface_get_data(image);
+            int stride = cairo_image_surface_get_stride(image);
+            for (int y=0; y<d->height; ++y) {
+                uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
+                for (int x=0; x<d->width; ++x)
+                    row[x] = (row[x] >> 24) >= 96 ? pixel : 0;
+            }
+            cairo_surface_mark_dirty(image);
+        }
         XImage *xi=XCreateImage(state.dpy,state.visual,32,ZPixmap,0,
                         (char*)cairo_image_surface_get_data(image),d->width,d->height,
                         32,cairo_image_surface_get_stride(image));
@@ -439,7 +491,12 @@ static bool draw_surface(const Draw *d)
                       state.visual,CWBackPixmap|CWBorderPixel|CWColormap|
                       CWOverrideRedirect|CWEventMask,&attrs);
     XFreePixmap(state.dpy,pixmap);
-    XStoreName(state.dpy,state.surface,"Quiver ARGB overlay");
+    XStoreName(state.dpy,state.surface,
+               state.binary ? "Quiver binary overlay" : "Quiver ARGB overlay");
+    Window group_owner = s.chain[s.count-1].id;
+    state.group_atom = XInternAtom(state.dpy, "_QUIVER_X11_OVERLAY_OWNER", False);
+    XChangeProperty(state.dpy, state.surface, state.group_atom, XA_WINDOW, 32,
+                    PropModeReplace, (unsigned char *)&group_owner, 1);
     XShapeCombineRectangles(state.dpy,state.surface,ShapeInput,0,0,NULL,0,
                             ShapeSet,Unsorted);
     int count=-1,order;
@@ -515,7 +572,9 @@ static bool command(char *line)
 
 int main(int argc, char **argv)
 {
-    if (argc!=3) return 2;
+    if (argc != 3 && (argc != 4 || strcmp(argv[3], "--binary") != 0))
+        return 2;
+    state.binary = argc == 4;
     char *end=NULL;
     errno=0;
     unsigned long id=strtoul(argv[2],&end,10);

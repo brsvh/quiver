@@ -64,11 +64,11 @@ The default uses the macOS renderer's normal coordinate orientation."
 
 (defcustom quiver-x11-rendering 'binary
   "Choose the graphical surface on Linux X11.
-`binary' uses the shaped native child window.  `alpha' requests smooth
-per-pixel opacity through an independent compositor helper, falling back
-to the child when the helper or compositor is unavailable.
+`binary' uses solid stroke pixels, through an independent compositor
+helper when available, otherwise a shaped native child.  `alpha' requests
+smooth per-pixel opacity through the helper, falling back to binary.
 A change takes effect on the next arrow session (or `quiver-refresh')."
-  :type '(choice (const :tag "Shaped child" binary)
+  :type '(choice (const :tag "Solid strokes" binary)
                  (const :tag "Antialiased, with fallback" alpha))
   :group 'quiver)
 

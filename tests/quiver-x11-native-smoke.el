@@ -12,6 +12,7 @@
 (defvar quiver-test-x11-target nil)
 (defvar quiver-test-x11-click nil)
 (defvar quiver-test-x11-window-id nil)
+(defvar quiver-test-x11-instance nil)
 
 (defun quiver-test-x11-log (format-string &rest args)
   (princ (concat (apply #'format format-string args) "\n") #'external-debugging-output))
@@ -64,7 +65,7 @@
   (if (quiver--current-session)
       (funcall (quiver--renderer-inspect
                 (quiver--session-renderer (quiver--current-session))))
-    (quiver-x11-inspect)))
+    (funcall (quiver--renderer-inspect quiver-test-x11-instance))))
 
 (defun quiver-test-x11-step (stage)
   (condition-case err
@@ -117,6 +118,8 @@
          (with-current-buffer quiver-test-x11-buffer (goto-char (point-min)))
          (quiver-draw (selected-window) quiver-test-x11-source
                       (list quiver-test-x11-target))
+         (setq quiver-test-x11-instance
+               (quiver--session-renderer (quiver--current-session)))
          (quiver-test-x11-refresh)
          (run-at-time 0.5 nil #'quiver-test-x11-step 'inspect))
         ('inspect
@@ -126,13 +129,16 @@
                 (curves (plist-get geometry :curves)))
            (unless (and (plist-get info :mapped)
                         (eq (plist-get info :opacity-mode) quiver-test-x11-expect)
-                        (or (eq quiver-test-x11-expect 'alpha)
+                        (eq (plist-get info :placement)
+                            (if (equal (getenv "QUIVER_COMPOSITOR") "1")
+                                'sibling 'child))
+                        (or (eq (plist-get info :placement) 'sibling)
                             (> (plist-get info :rectangles) 0))
                         (= (plist-get info :input-rectangles) 0)
                         (= (length curves) 1))
              (error "Unexpected native surface: %S / %S" info geometry))
-           (when (and (eq quiver-test-x11-expect 'binary)
-                      (= (plist-get info :parent-depth) 32)
+           (when (and (eq (plist-get info :placement) 'child)
+                      (= (or (plist-get info :parent-depth) 0) 32)
                       (not (and (plist-get info :damage-repaint)
                                 (> (plist-get info :repaint-count) 0))))
              (error "ARGB parent did not receive repaint notification: %S" info))
@@ -149,8 +155,8 @@
                             :clip clip :curve (car curves)
                             :style (quiver--style quiver-test-x11-parent))))))
          (quiver-test-x11-shot "overlay")
-         (when (eq quiver-test-x11-expect 'alpha)
-           ;; Synchronous external test: the helper must track actual
+         (when (eq (plist-get (quiver-test-x11-inspect) :placement) 'sibling)
+           ;; Synchronous external test: either compositor mode must track actual
            ;; Emacs WM movement/restacks even without new Lisp paint calls.
            (quiver-test-x11-log "%s"
              (quiver-test-x11-run "python3" "tests/quiver-x11-alpha-lifecycle.py"
@@ -174,7 +180,7 @@
          (run-at-time 0.5 nil #'quiver-test-x11-step 'finish))
         ('finish
          (quiver-test-x11-shot "after")
-         (unless (= 0 (plist-get (quiver-x11-inspect) :window))
+         (unless (= 0 (plist-get (quiver-test-x11-inspect) :window))
            (error "Native surface not released"))
          (with-temp-buffer
            (when (eq 0 (call-process "xwininfo" nil t nil "-id"

@@ -154,6 +154,30 @@ jobs:
           docker run --init --rm -e QUIVER_COMPOSITOR=0 -e QUIVER_PROBE_EXPECT=binary -e QUIVER_PROBE_OUTPUT=/output \
             -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/alpha-fallback:/output" \
             quiver-x11-ci bash dev/x11/run-gui.sh make x11-alpha-smoke
+      - name: Verify simultaneous independent X11 split surfaces
+        run: |
+          failed=0
+          for scenario in binary binary-picom alpha fallback; do
+            echo "::group::X11 multi-window $scenario"
+            compositor=0
+            renderer=binary
+            expected=binary
+            case "$scenario" in
+              binary-picom) compositor=1 ;;
+              alpha) compositor=1; renderer=alpha; expected=alpha ;;
+              fallback) renderer=alpha ;;
+            esac
+            output="$RUNNER_TEMP/quiver-x11/multi-$scenario"
+            mkdir -p "$output"
+            chmod 777 "$output"
+            docker run --init --rm -e QUIVER_COMPOSITOR="$compositor" \
+              -e QUIVER_MULTI_RENDERER="$renderer" -e QUIVER_PROBE_EXPECT="$expected" \
+              -e QUIVER_PROBE_OUTPUT=/output \
+              -v "$PWD:/checkout:ro" -v "$output:/output" \
+              quiver-x11-ci bash dev/x11/run-gui.sh make x11-multi-smoke || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
       - name: Save native X11 evidence
         if: always()
         uses: actions/upload-artifact@v7.0.2

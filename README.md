@@ -24,7 +24,7 @@ The macOS renderer draws transparent CoreAnimation vector paths without modifyin
 - For Windows graphical arrows: native Windows 10/11 x64 Emacs and Visual Studio Build Tools with Desktop development with C++. The standalone helper needs neither an Emacs module header nor dynamic-module support.
 - For automatic annotations: one of the semantic providers listed above.
 
-Native rendering is optional; the Lisp package and highlighting fallback do not require native build tools. Linux X11 offers a shaped, click-through child window and an optional composited, antialiased renderer with per-pixel opacity. Native Wayland draws antialiased translucent Cairo paths directly into GTK's paint context, without an extra window or compositor-specific protocol.
+Native rendering is optional; the Lisp package and highlighting fallback do not require native build tools. Linux X11 offers solid or antialiased click-through strokes using an independent compositor helper when available, or a shaped native child without it. Native Wayland draws antialiased translucent Cairo paths directly into GTK's paint context, without an extra window or compositor-specific protocol.
 
 ## Installation
 
@@ -122,10 +122,10 @@ Python or external language server is needed for the helper itself.
 (setq quiver-x11-rendering 'alpha)
 ```
 
-The default is `binary`, the shaped child, which works without compositing.
-The alpha renderer requires a running compositor and a suitable ARGB visual.
+The default is `binary`, which preserves solid stroke coverage. With a compositor and the helper installed, it uses a separate root sibling to avoid parent repaint corruption. Without them it uses a shaped child.
+Both sibling modes require a running compositor and a suitable ARGB visual.
 If the helper is missing, exits, or does not acknowledge a command, Quiver
-falls back to the shaped child. `M-x quiver-renderer-diagnostics` reports
+falls back to binary coverage, using a sibling if possible or the shaped child otherwise. `M-x quiver-renderer-diagnostics` reports
 the actual opacity mode. The alpha implementation has been tested under
 Xvfb/Openbox/Picom; other window managers and compositors remain to be
 validated. Set the option back to `binary` if your setup misbehaves.
@@ -343,7 +343,7 @@ Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Way
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
 - Stale replies are discarded. Eglot cancellation is logical only; lsp-mode requests additionally use cancellation tokens.
 - lsp-mode currently requires version 10's position codecs and one ordinary workspace. It honors explicit UTF-8/16/32 and the protocol's UTF-16 default for Quiver queries, without changing the client's own settings or document synchronization. If a client sends incorrect incremental updates, Quiver cannot repair them.
-- Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. The optional alpha renderer uses an independent root-level sibling tracked by a separate process; a resize or invalidated native geometry can retire it for the current binding and fall back to binary. Very short transient restacking races and other compositors are not covered by the current CI.
+- Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. With a compositor and the helper installed, both modes use independent root-level siblings tracked by separate processes. Alpha failure attempts a binary sibling before falling back to the shaped child. The child-only path can still exhibit repaint artifacts on some composited ARGB parents if the helper is unavailable. Very short transient restacking races and other compositors are not covered by the current CI.
 - Windows uses an owned, click-through layered window with GDI+ antialiasing and a persistent helper for the active drawing session. GUI CI validates native Emacs 30.2 x64 on Windows Server 2025 at 100%, 125%, and 150% scaling, including installed-renderer input, worker reuse, and automatic recovery after worker termination. The direct probe also passes window lifecycle checks at 100% and live scale changes on one display. Actual mixed-monitor moves, installed-controller recovery during live DPI transitions, native ARM64, and other Windows/Emacs GUI configurations remain unverified. See the [Windows development lab](docs/windows-development.md).
 - Native Wayland uses GTK 3 and a uniquely identified EmacsFixed widget. Nested CI validates Weston on Emacs 30.1 and 31.1 at scales 1 and 2, Mutter and KWin on Emacs 30.1, KWin at 150%, and live Mutter 1x/2x frame moves. Non-Wayland PGTK displays, child frames and ambiguous widget hierarchies are rejected; semantic mode falls back to highlights when attachment or updates fail. Full desktop shells, hardware rendering, mixed fractional/integer monitors and ordinary non-fullscreen resize/move behavior remain outside the validated matrix.
 

@@ -26,7 +26,7 @@
 (require 'cl-lib)
 
 (defvar quiver-x11-rendering)
-(declare-function quiver--x11-alpha-backend "quiver-x11-alpha" ())
+(declare-function quiver--x11-alpha-backend "quiver-x11-alpha" (mode))
 
 (declare-function quiver-native-bind "quiver-native" (title))
 (declare-function quiver-native-update "quiver-native" (clip curves style flip-y))
@@ -34,11 +34,12 @@
 (declare-function quiver-native-clear "quiver-native" ())
 (declare-function quiver-native-inspect "quiver-native" ())
 
-(declare-function quiver-x11-bind "quiver-x11-native" (display id))
-(declare-function quiver-x11-update "quiver-x11-native" (clip curves style flip-y))
-(declare-function quiver-x11-hide "quiver-x11-native" ())
-(declare-function quiver-x11-clear "quiver-x11-native" ())
-(declare-function quiver-x11-inspect "quiver-x11-native" ())
+(declare-function quiver-x11-create "quiver-x11-native" ())
+(declare-function quiver-x11-bind "quiver-x11-native" (handle display id))
+(declare-function quiver-x11-update "quiver-x11-native" (handle clip curves style flip-y))
+(declare-function quiver-x11-hide "quiver-x11-native" (handle))
+(declare-function quiver-x11-clear "quiver-x11-native" (handle))
+(declare-function quiver-x11-inspect "quiver-x11-native" (handle))
 
 (declare-function quiver-pgtk-bind "quiver-pgtk-native" (title))
 (declare-function quiver-pgtk-update "quiver-pgtk-native" (clip curves style flip-y))
@@ -125,12 +126,12 @@ its original title.  The module keeps only a weak reference to the native view."
       (unless (file-exists-p file)
         (user-error "X11 module not built: run M-x quiver-build-native"))
       (module-load file)))
-  (unless (cl-every #'fboundp '(quiver-x11-bind quiver-x11-update
+  (unless (cl-every #'fboundp '(quiver-x11-create quiver-x11-bind quiver-x11-update
                               quiver-x11-hide quiver-x11-clear quiver-x11-inspect))
     (user-error "Old X11 module loaded: rebuild and restart Emacs")))
 
-(defun quiver--x11-bind (frame)
-  "Attach to FRAME's actual inner X window on its own display."
+(defun quiver--x11-bind (handle frame)
+  "Attach HANDLE to FRAME's actual inner X window on its display."
   (let* ((value (frame-parameter frame 'window-id))
          (id (cond ((integerp value) value)
                    ((and (stringp value) (string-match-p "\\`[0-9]+\\'" value))
@@ -138,16 +139,30 @@ its original title.  The module keeps only a weak reference to the native view."
          (display (or (frame-parameter frame 'display) (terminal-name frame))))
     (unless (and id (> id 0) (stringp display))
       (user-error "Quiver X11: missing frame window identity"))
-    (quiver-x11-bind display id)))
+    (quiver-x11-bind handle display id)))
+
+(defun quiver--x11-instantiate (_frame)
+  "Return a private operation set; allocate its native handle at bind time."
+  (let (handle)
+    (quiver--renderer-create
+     :name 'x11
+     :bind (lambda (frame)
+             (unless handle (setq handle (quiver-x11-create)))
+             (quiver--x11-bind handle frame))
+     :update (lambda (&rest args) (apply #'quiver-x11-update handle args))
+     :hide (lambda () (when handle (quiver-x11-hide handle)))
+     :clear (lambda ()
+              (when handle
+                (unwind-protect (quiver-x11-clear handle)
+                  (setq handle nil))))
+     :inspect (lambda ()
+                (if handle (quiver-x11-inspect handle)
+                  '(:window 0 :mapped nil :opacity-mode binary :placement child))))))
 
 (defconst quiver--x11-renderer
   (quiver--renderer-create
-   :name 'x11 :load #'quiver--x11-load :bind #'quiver--x11-bind
-   :update (lambda (&rest args) (apply #'quiver-x11-update args))
-   :hide (lambda () (quiver-x11-hide))
-   :clear (lambda () (quiver-x11-clear))
-   :inspect (lambda () (quiver-x11-inspect)))
-  "Linux X11 shaped Cairo surface adapter.")
+   :name 'x11 :load #'quiver--x11-load :instantiate #'quiver--x11-instantiate)
+  "Factory for independent Linux X11 shaped Cairo surfaces.")
 
 (defun quiver--pgtk-load (frame directory)
   "Load the native Wayland module from DIRECTORY for graphical PGTK FRAME."
@@ -232,13 +247,13 @@ Do not touch the currently attached surface."
     (unless renderer
       (user-error "Quiver has no graphical renderer for %s"
                   (or (window-system frame) "terminal frames")))
-    ;; Keep the registered child adapter unchanged, including for tests and
-    ;; callers that substitute another renderer.  Load the optional helper
-    ;; adapter only when explicitly requested for a real X11 session.
+    ;; Real X11 sessions choose the compositor-aware transport for both
+    ;; stroke modes. A substituted test descriptor remains unchanged.
+    ;; The instance binds the child first and starts a sibling only when
+    ;; the actual screen has a compositor and the helper is installed.
     (when (and (eq renderer quiver--x11-renderer)
-               (eq quiver-x11-rendering 'alpha)
                (require 'quiver-x11-alpha nil t))
-      (setq renderer (quiver--x11-alpha-backend)))
+      (setq renderer (quiver--x11-alpha-backend quiver-x11-rendering)))
     (funcall (quiver--renderer-load renderer) frame directory)
     renderer))
 

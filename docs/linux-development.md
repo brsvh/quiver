@@ -1,7 +1,7 @@
 # Linux graphical development
 
-The Linux X11 backend uses Cairo to rasterize Quiver's shared Bézier paths
-into a shaped native child window. The window belongs to the actual inner
+The Linux X11 backend uses Cairo to rasterize Quiver's shared Bézier paths.
+The noncomposited binary path draws into a shaped native child window. The window belongs to the actual inner
 Emacs X window, so it moves and stacks with its parent. A separate XCB
 connection uses checked requests, without installing a process-global Xlib
 error handler. X Shape 1.1 gives the window an empty input region.
@@ -15,6 +15,9 @@ notification on actual map/unmap transitions when Damage 1.1 and XFixes 2
 are available. This addresses a Picom/Xvfb incremental-repaint artifact
 without writing into the parent's drawable or changing compositor settings.
 The native diagnostics report parent depth and repaint count.
+Each binary drawing session now owns an opaque native handle, a separate XCB
+connection and its own child, shape and geometry cache. Rebuild the X11
+module and restart Emacs after updating from the previous singleton ABI.
 
 ## Docker desktop
 
@@ -140,8 +143,8 @@ production event-driven renderer. This synthetic probe remains separate from the
 
 The optional C/Cairo helper lives in `native/quiver-x11-alpha.c`, and the
 Lisp adapter in `quiver-x11-alpha.el`. The regular explicit native build
-creates it when the additional X11 libraries are present. The shaped child
-remains the default in installed Emacs.
+creates it when the additional X11 libraries are present. Binary coverage remains the default in installed Emacs; with the helper
+and compositor present it uses a root sibling instead of the shaped child.
 
 ```sh
 QUIVER_X11_ALPHA=1 docker compose -f dev/x11/compose.yaml up --build --force-recreate -d
@@ -150,7 +153,8 @@ QUIVER_X11_ALPHA=1 docker compose -f dev/x11/compose.yaml up --build --force-rec
 This selects the same public `quiver-x11-rendering` customization used by
 ordinary installations. M-x quiver-renderer-diagnostics reports
 `:opacity-mode alpha` or `binary`. Missing compositor, helper exit or an
-unacknowledged command falls back to the child. The independent process
+unacknowledged command falls back to binary; an available compositor
+can use a binary sibling, otherwise the shaped child. The independent process
 closes its X connection on EOF or exit and never calls Emacs APIs.
 Geometry changes can retire the helper for the current binding.
 
@@ -161,3 +165,69 @@ without writing to foreign windows. CI verifies real Emacs source-over
 pixels, physical mouse input, movement, overlapping-window occlusion and
 cleanup, as well as the fallback. The synthetic Python probes are
 development tests only, not runtime dependencies.
+
+## Independent split rendering
+
+The ARGB adapter creates a separate helper, transport state, acknowledgement
+deadline and binary fallback instance for every drawing session. Helpers
+above one actual WM owner recognize a contiguous group of tagged overlay
+siblings, rather than fighting for the same immediately-adjacent position.
+Unrelated windows still end the group. The GUI lab tests two real splits
+with binary surfaces (with and without Picom), two composited alpha
+surfaces, and two binary fallbacks without a compositor. It checks native
+bounds and stacking stability, physical clicks, per-split pixel accuracy,
+style changes, targeted destruction, and loss of just one alpha worker.
+These checks do not yet change the public selected-window activation policy.
+
+### Split repaint regression
+
+The first multi-window CI run passed uncomposited binary rendering but
+captured both cyan strokes turning black after selecting the splits under
+Picom. All 453 pixels of the second stroke changed from black back to cyan
+when the first stroke was updated. The native geometry and resource IDs
+remained unchanged. Identical updates had been unconditionally raising
+both sibling children. The stacking check now verifies parent membership
+and raises only when a viewable child above the surface overlaps its clip.
+Disjoint siblings retain their order, and genuine raises still notify the
+ARGB parent of damage. The regression test compares subsequent captures
+against the original valid overlay, including after physical selection.
+All four multi-window scenarios run even when one fails. Fresh CI is
+required to confirm the fix.
+
+The conditional-restacking change alone did not fix the Picom case. The
+second CI artifact showed the exact 517 and 453 original cyan stroke pixels
+turning black on parent redisplay, and the remaining stroke turning black
+after its sibling was cleared. All other new multi-window scenarios passed,
+including simultaneous alpha and isolated alpha-worker failure.
+A smaller local Xvfb/Picom 12.5 experiment with nested 32-bit X windows and
+two shaped cyan children reproduced the failure with a parent XRender fill:
+XGetImage of the children still returned cyan while the composited screen
+was black. A full XDamageAdd on the parent alone restored both strokes;
+changing child depth or explicitly redirecting the children did not prevent
+the corruption. The third CI run confirmed cached damage requests were sent but still
+observed black strokes after editor redisplay. The conditional-stacking
+and destruction-order changes remain, but repeated damage on cached
+redraws is not a reliable fix and has been removed.
+
+### Composited binary siblings
+
+Rather than keep trying to repair a parent's flattened composition,
+both stroke modes use the existing independent root-sibling helper
+when a compositor is active and the executable is available. Binary
+mode rasterizes full coverage and thresholds it at 96, matching the
+shaped child: pixels are either fully transparent or fully opaque
+in the selected RGB color. Nonzero opacity remains solid in binary
+mode. The native module queries the compositor selection on the actual
+parent screen. If an alpha worker fails while the compositor remains,
+one binary sibling is attempted before falling back to the child.
+Without the helper or compositor, the existing shaped child still
+works, subject to the known composited-child repaint limitation.
+
+A local Xvfb/Picom 12.5 reproduction with two root-level binary ARGB
+siblings passed repeated parent XRender fills, a change in one stroke,
+and targeted destruction with pixel-identical sibling captures.
+This is an isolated native experiment, not a full Emacs test. The CI
+tests require root parentage, correct stacking, and unchanged original
+stroke pixels through the same split-selection regression, for both
+compositor modes. The single-window lifecycle test also exercises
+both types of compositor sibling. CI must validate the new integration.
