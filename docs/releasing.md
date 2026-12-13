@@ -51,3 +51,22 @@ MELPA asks for AI-assistance attribution and substantive human review before
 submission. The source headers disclose ChatGPT assistance. Attribution is
 not a substitute for maintainer review. Upstream acceptance is a separate
 process and must not be represented as complete before approval.
+
+### CI during development
+
+CI automatically selects affected platforms on pull requests and pushes to
+`main`. X11-only changes run the X11 lab (including ERT); Windows and
+Wayland changes run their native lanes plus one portable ERT lane; macOS-only
+changes run the two macOS lanes. Changes to shared code, build/workflow
+configuration, packaging or unknown files use the full matrix. Documentation
+alone needs no native jobs. The shared Cairo screenshot helper selects both
+X11 and Wayland. A newer commit cancels an obsolete run, and one failed lane
+cancels the remaining matrix jobs. X11 stops at its first failed scenario.
+
+For a targeted diagnostic run, select a scope in Actions → CI → Run workflow
+or use `gh workflow run CI --ref BRANCH -f scope=x11` (also `wayland`,
+`windows`, `macos`, `lisp`, or `packaging`). Manual targeted runs are
+not release evidence. Release branches named `release/...`, version tags,
+and manual `scope=full` runs select all 17 test lanes. Require a successful
+full run on the release commit before tagging. If configuring a required
+branch check, use the stable `CI result` job, not every optional lane name.

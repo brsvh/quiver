@@ -3,60 +3,103 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Test scope (full for release validation)
+        type: choice
+        required: true
+        default: full
+        options:
+          - full
+          - x11
+          - wayland
+          - windows
+          - macos
+          - lisp
+          - packaging
 
 permissions:
   contents: read
 
+# A newer commit makes an earlier run of the same PR or branch obsolete.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lisp:
-    name: Emacs ${{ matrix.emacs }} / ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-latest, emacs: '30.1'}
-          - {os: ubuntu-latest, emacs: '30.2'}
-          - {os: ubuntu-latest, emacs: '31.1'}
-          - {os: macos-15, emacs: '30.2'}
-          - {os: macos-15, emacs: '31.1'}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  plan:
+    name: Select affected tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      run: ${{ steps.plan.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # purcell/setup-emacs, pinned to the inspected revision.
+          fetch-depth: 0
+      - name: Check test selection rules
+        run: python3 -m unittest discover -s dev/ci -p 'test_*.py'
+      - name: Select lanes
+        id: plan
+        env:
+          QUIVER_CI_SCOPE: ${{ inputs.scope || 'auto' }}
+        run: python3 dev/ci/plan.py
+
+  # All selected lanes are in ONE matrix, so any hard failure cancels
+  # queued and running siblings, including different operating systems.
+  test:
+    needs: plan
+    if: ${{ needs.plan.outputs.run == 'true' }}
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ matrix.fetch_depth }}
       - uses: purcell/setup-emacs@34c6ded44899fd1bf74d2889558befd1750e61a7
+        if: ${{ matrix.family == 'lisp' }}
         with:
           version: ${{ matrix.emacs }}
+
       - name: Emacs version
+        if: ${{ matrix.family == 'lisp' }}
         run: emacs --version
+
       - name: Byte compile Lisp
+        if: ${{ matrix.family == 'lisp' }}
         run: make byte-compile
+
       - name: Test byte-compiled code
+        if: ${{ matrix.family == 'lisp' }}
         run: make test
+
       - name: Package installation and autoload smoke test
+        if: ${{ matrix.family == 'lisp' }}
         run: |
           make clean
           make package-smoke
+
       - name: Build and load native module
-        if: runner.os == 'macOS'
+        if: ${{ matrix.family == 'lisp' && (runner.os == 'macOS') }}
         run: make native-smoke
 
-  lsp-mode:
-    name: lsp-mode / real transport
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: purcell/setup-emacs@34c6ded44899fd1bf74d2889558befd1750e61a7
+        if: ${{ matrix.family == 'lsp-mode' }}
         with:
           version: '31.1'
+
       - name: Install optional lsp-mode client
+        if: ${{ matrix.family == 'lsp-mode' }}
         run: |
           emacs -Q --batch --eval '(progn
             (require (quote package))
@@ -67,22 +110,18 @@ jobs:
             (package-initialize)
             (package-refresh-contents)
             (package-install (quote lsp-mode)))'
+
       - name: Test real client with stdio fixture
+        if: ${{ matrix.family == 'lsp-mode' }}
         run: make lsp-mode-test
 
-  packaging:
-    name: MELPA packaging and lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
       - uses: purcell/setup-emacs@34c6ded44899fd1bf74d2889558befd1750e61a7
+        if: ${{ matrix.family == 'packaging' }}
         with:
           version: '31.1'
+
       - name: Install release-check tools
+        if: ${{ matrix.family == 'packaging' }}
         run: |
           emacs -Q --batch --eval '(progn
             (require (quote package))
@@ -94,118 +133,33 @@ jobs:
             (package-refresh-contents)
             (package-install (quote package-lint))
             (package-install (quote package-build)))'
+
       - name: Build and install MELPA archives
+        if: ${{ matrix.family == 'packaging' }}
         run: make melpa-smoke
+
       - name: Check package and docstrings
-        if: success() || failure()
+        if: ${{ matrix.family == 'packaging' }}
         run: make package-lint
 
-  x11:
-    name: Linux X11 GUI lab
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build graphical Linux test image
-        run: docker build -f dev/x11/Dockerfile -t quiver-x11-ci .
-      - name: Run ERT in the Linux image
-        run: docker run --rm -v "$PWD:/checkout:ro" quiver-x11-ci make test
-      - name: Exercise real X11 glyph geometry and renderer dispatch
-        run: docker run --init --rm -v "$PWD:/checkout:ro" quiver-x11-ci bash dev/x11/run-gui.sh make x11-smoke
+      - name: Run X11 lab
+        if: ${{ matrix.family == 'x11' }}
+        run: bash dev/x11/ci.sh
 
-
-      - name: Test native X11 renderer without compositor
-        run: |
-          mkdir -p "$RUNNER_TEMP/quiver-x11/uncomposited" "$RUNNER_TEMP/quiver-x11/composited"
-          chmod 777 "$RUNNER_TEMP/quiver-x11/"*
-          docker run --init --rm -e QUIVER_PROBE_OUTPUT=/output \
-            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/uncomposited:/output" \
-            quiver-x11-ci bash dev/x11/run-gui.sh make x11-native-smoke
-      - name: Test native X11 renderer with compositor
-        run: |
-          docker run --init --rm -e QUIVER_COMPOSITOR=1 -e QUIVER_PROBE_OUTPUT=/output \
-            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/composited:/output" \
-            quiver-x11-ci bash dev/x11/run-gui.sh make x11-native-smoke
-      - name: Validate independent ARGB surface
-        run: |
-          mkdir -p "$RUNNER_TEMP/quiver-x11/argb"
-          chmod 777 "$RUNNER_TEMP/quiver-x11/argb"
-          docker run --init --rm -e QUIVER_COMPOSITOR=1 \
-            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/argb:/output" \
-            quiver-x11-ci bash dev/x11/run-gui.sh python3 dev/x11/alpha-probe.py --output /output
-      - name: Validate autonomous ARGB window lifecycle
-        run: |
-          mkdir -p "$RUNNER_TEMP/quiver-x11/argb-lifecycle"
-          chmod 777 "$RUNNER_TEMP/quiver-x11/argb-lifecycle"
-          docker run --init --rm -e QUIVER_COMPOSITOR=1 \
-            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/argb-lifecycle:/output" \
-            quiver-x11-ci bash dev/x11/run-gui.sh python3 dev/x11/alpha-tracker.py --output /output
-      - name: Exercise compiled ARGB helper on real Emacs
-        run: |
-          mkdir -p "$RUNNER_TEMP/quiver-x11/alpha-emacs" "$RUNNER_TEMP/quiver-x11/alpha-fallback"
-          chmod 777 "$RUNNER_TEMP/quiver-x11/alpha-emacs" "$RUNNER_TEMP/quiver-x11/alpha-fallback"
-          docker run --init --rm -e QUIVER_COMPOSITOR=1 -e QUIVER_PROBE_OUTPUT=/output \
-            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/alpha-emacs:/output" \
-            quiver-x11-ci bash dev/x11/run-gui.sh make x11-alpha-smoke
-      - name: Verify ARGB opt-in falls back without compositor
-        run: |
-          docker run --init --rm -e QUIVER_COMPOSITOR=0 -e QUIVER_PROBE_EXPECT=binary -e QUIVER_PROBE_OUTPUT=/output \
-            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/alpha-fallback:/output" \
-            quiver-x11-ci bash dev/x11/run-gui.sh make x11-alpha-smoke
-      - name: Verify simultaneous independent X11 split surfaces
-        run: |
-          failed=0
-          for scenario in binary binary-picom alpha fallback; do
-            echo "::group::X11 multi-window $scenario"
-            compositor=0
-            renderer=binary
-            expected=binary
-            case "$scenario" in
-              binary-picom) compositor=1 ;;
-              alpha) compositor=1; renderer=alpha; expected=alpha ;;
-              fallback) renderer=alpha ;;
-            esac
-            output="$RUNNER_TEMP/quiver-x11/multi-$scenario"
-            mkdir -p "$output"
-            chmod 777 "$output"
-            docker run --init --rm -e QUIVER_COMPOSITOR="$compositor" \
-              -e QUIVER_MULTI_RENDERER="$renderer" -e QUIVER_PROBE_EXPECT="$expected" \
-              -e QUIVER_PROBE_OUTPUT=/output \
-              -v "$PWD:/checkout:ro" -v "$output:/output" \
-              quiver-x11-ci bash dev/x11/run-gui.sh make x11-multi-smoke || failed=1
-            echo "::endgroup::"
-          done
-          exit "$failed"
       - name: Save native X11 evidence
-        if: always()
+        if: ${{ !cancelled() && matrix.family == 'x11' }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: x11-native-evidence
           path: ${{ runner.temp }}/quiver-x11/
           if-no-files-found: ignore
 
-  wayland:
-    name: PGTK / native Wayland (Emacs ${{ matrix.emacs }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - emacs: '30.1'
-            target: lab30
-          - emacs: '31.1'
-            target: lab31
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Build PGTK and nested Weston lab
+        if: ${{ matrix.family == 'wayland' }}
         run: docker build --target ${{ matrix.target }} -f dev/wayland/Dockerfile -t quiver-wayland-ci .
+
       - name: Verify browser desktop and published HTTP port
-        if: matrix.emacs == '30.1'
+        if: ${{ matrix.family == 'wayland' && (matrix.emacs == '30.1') }}
         run: |
           name=quiver-wayland-browser
           trap 'docker logs "$name" 2>&1 || true; docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
@@ -227,45 +181,39 @@ jobs:
           grep -qi novnc /tmp/quiver-vnc.html
           docker exec "$name" python3 -c 'import socket; s=socket.create_connection(("127.0.0.1",5900),2); assert s.makefile("rb").read(12).startswith(b"RFB "); s.close()'
           docker logs "$name" 2>&1 | grep 'VNC RFB handshake ready'
+
       - name: Verify native rendering and lifecycle at scale 1
-        if: success() || failure()
+        if: ${{ matrix.family == 'wayland' }}
         run: |
           mkdir -p "$RUNNER_TEMP/quiver-wayland/scale-1"
           chmod 777 "$RUNNER_TEMP/quiver-wayland/scale-1"
           docker run --init --rm -e QUIVER_PROBE_OUTPUT=/output -e QUIVER_WAYLAND_SCALE=1 \
             -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-wayland/scale-1:/output" \
             quiver-wayland-ci smoke
+
       - name: Verify native rendering and lifecycle at scale 2
-        if: success() || failure()
+        if: ${{ matrix.family == 'wayland' }}
         run: |
           mkdir -p "$RUNNER_TEMP/quiver-wayland/scale-2"
           chmod 777 "$RUNNER_TEMP/quiver-wayland/scale-2"
           docker run --init --rm -e QUIVER_PROBE_OUTPUT=/output -e QUIVER_WAYLAND_SCALE=2 \
             -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-wayland/scale-2:/output" \
             quiver-wayland-ci smoke
+
       - name: Save Wayland evidence
-        if: always()
+        if: ${{ !cancelled() && matrix.family == 'wayland' }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: wayland-probe-evidence-${{ matrix.emacs }}
           path: ${{ runner.temp }}/quiver-wayland/
           if-no-files-found: ignore
 
-  wayland-compositors:
-    name: PGTK / ${{ matrix.compositor }} (Emacs 30.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        compositor: [mutter, kwin]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Build the selected compositor lab
+        if: ${{ matrix.family == 'wayland-compositors' }}
         run: docker build --target lab-${{ matrix.compositor }} -f dev/wayland/Dockerfile -t quiver-compositor-ci .
+
       - name: Verify real native rendering, input and lifecycle
+        if: ${{ matrix.family == 'wayland-compositors' }}
         run: |
           mkdir -p "$RUNNER_TEMP/quiver-compositor"
           chmod 777 "$RUNNER_TEMP/quiver-compositor"
@@ -273,39 +221,21 @@ jobs:
             -e QUIVER_WAYLAND_COMPOSITOR=${{ matrix.compositor }} -e QUIVER_WAYLAND_SCALE=1 \
             -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-compositor:/output" \
             quiver-compositor-ci smoke
+
       - name: Save compositor evidence
-        if: always()
+        if: ${{ !cancelled() && matrix.family == 'wayland-compositors' }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: wayland-${{ matrix.compositor }}-evidence
           path: ${{ runner.temp }}/quiver-compositor/
           if-no-files-found: ignore
 
-  wayland-scaling:
-    name: PGTK / ${{ matrix.name }} (Emacs 30.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: KWin fractional 150%
-            compositor: kwin
-            scale: '1.5'
-            mode: smoke
-            artifact: kwin-fractional
-          - name: Mutter mixed DPI
-            compositor: mutter
-            scale: '1'
-            mode: mixed
-            artifact: mutter-mixed
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Build the compositor lab
+        if: ${{ matrix.family == 'wayland-scaling' }}
         run: docker build --target lab-${{ matrix.compositor }} -f dev/wayland/Dockerfile -t quiver-scaling-ci .
+
       - name: Exercise real output scaling
+        if: ${{ matrix.family == 'wayland-scaling' }}
         env:
           COMPOSITOR: ${{ matrix.compositor }}
           OUTPUT_SCALE: ${{ matrix.scale }}
@@ -317,54 +247,60 @@ jobs:
             -e QUIVER_WAYLAND_COMPOSITOR="$COMPOSITOR" -e QUIVER_WAYLAND_SCALE="$OUTPUT_SCALE" \
             -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-scaling:/output" \
             quiver-scaling-ci "$LAB_MODE"
+
       - name: Save scaling evidence
-        if: always()
+        if: ${{ !cancelled() && matrix.family == 'wayland-scaling' }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: wayland-${{ matrix.artifact }}-evidence
           path: ${{ runner.temp }}/quiver-scaling/
           if-no-files-found: ignore
 
-  windows-gui:
-    name: Win32 / native layered-window probe (Emacs 30.2)
-    runs-on: windows-2025
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Build helper and test real Windows Emacs
+        if: ${{ matrix.family == 'windows-gui' }}
         shell: pwsh
         run: |
           ./dev/windows/run-gui.ps1 -OutputDirectory "$env:RUNNER_TEMP/quiver-win32"
+
       - name: Save Windows GUI evidence
-        if: always()
+        if: ${{ !cancelled() && matrix.family == 'windows-gui' }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: win32-probe-evidence
           path: ${{ runner.temp }}/quiver-win32/
           if-no-files-found: ignore
 
-  windows-scaling:
-    name: Win32 / real ${{ matrix.scale }}% scaling (Emacs 30.2)
-    runs-on: windows-2025
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        scale: [125, 150]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Exercise actual scaled desktop
+        if: ${{ matrix.family == 'windows-scaling' }}
         shell: pwsh
         run: |
           ./dev/windows/run-gui.ps1 -OutputDirectory "$env:RUNNER_TEMP/quiver-win32" -ScalePercent ${{ matrix.scale }} -ConfigureDpi
+
       - name: Save Windows scaling evidence
-        if: always()
+        if: ${{ !cancelled() && matrix.family == 'windows-scaling' }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: win32-${{ matrix.scale }}-evidence
           path: ${{ runner.temp }}/quiver-win32/
           if-no-files-found: ignore
+
+  result:
+    name: CI result
+    needs: [plan, test]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every selected lane to succeed
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          RUN_TESTS: ${{ needs.plan.outputs.run }}
+        run: |
+          test "$PLAN_RESULT" = success
+          if [[ "$RUN_TESTS" == true ]]; then
+            test "$TEST_RESULT" = success
+          else
+            test "$RUN_TESTS" = false
+            test "$TEST_RESULT" = skipped
+          fi

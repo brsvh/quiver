@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# All X11 development checks, in the order used by CI. Stop at first failure.
+set -euo pipefail
+
+printf '\n== %s ==\n' 'Build graphical Linux test image'
+docker build -f dev/x11/Dockerfile -t quiver-x11-ci .
+
+printf '\n== %s ==\n' 'Run ERT in the Linux image'
+docker run --rm -v "$PWD:/checkout:ro" quiver-x11-ci make test
+
+printf '\n== %s ==\n' 'Exercise real X11 glyph geometry and renderer dispatch'
+docker run --init --rm -v "$PWD:/checkout:ro" quiver-x11-ci bash dev/x11/run-gui.sh make x11-smoke
+
+printf '\n== %s ==\n' 'Test native X11 renderer without compositor'
+mkdir -p "$RUNNER_TEMP/quiver-x11/uncomposited" "$RUNNER_TEMP/quiver-x11/composited"
+chmod 777 "$RUNNER_TEMP/quiver-x11/"*
+docker run --init --rm -e QUIVER_PROBE_OUTPUT=/output \
+  -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/uncomposited:/output" \
+  quiver-x11-ci bash dev/x11/run-gui.sh make x11-native-smoke
+
+printf '\n== %s ==\n' 'Test native X11 renderer with compositor'
+docker run --init --rm -e QUIVER_COMPOSITOR=1 -e QUIVER_PROBE_OUTPUT=/output \
+  -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/composited:/output" \
+  quiver-x11-ci bash dev/x11/run-gui.sh make x11-native-smoke
+
+printf '\n== %s ==\n' 'Validate independent ARGB surface'
+mkdir -p "$RUNNER_TEMP/quiver-x11/argb"
+chmod 777 "$RUNNER_TEMP/quiver-x11/argb"
+docker run --init --rm -e QUIVER_COMPOSITOR=1 \
+  -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/argb:/output" \
+  quiver-x11-ci bash dev/x11/run-gui.sh python3 dev/x11/alpha-probe.py --output /output
+
+printf '\n== %s ==\n' 'Validate autonomous ARGB window lifecycle'
+mkdir -p "$RUNNER_TEMP/quiver-x11/argb-lifecycle"
+chmod 777 "$RUNNER_TEMP/quiver-x11/argb-lifecycle"
+docker run --init --rm -e QUIVER_COMPOSITOR=1 \
+  -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/argb-lifecycle:/output" \
+  quiver-x11-ci bash dev/x11/run-gui.sh python3 dev/x11/alpha-tracker.py --output /output
+
+printf '\n== %s ==\n' 'Exercise compiled ARGB helper on real Emacs'
+mkdir -p "$RUNNER_TEMP/quiver-x11/alpha-emacs" "$RUNNER_TEMP/quiver-x11/alpha-fallback"
+chmod 777 "$RUNNER_TEMP/quiver-x11/alpha-emacs" "$RUNNER_TEMP/quiver-x11/alpha-fallback"
+docker run --init --rm -e QUIVER_COMPOSITOR=1 -e QUIVER_PROBE_OUTPUT=/output \
+  -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/alpha-emacs:/output" \
+  quiver-x11-ci bash dev/x11/run-gui.sh make x11-alpha-smoke
+
+printf '\n== %s ==\n' 'Verify ARGB opt-in falls back without compositor'
+docker run --init --rm -e QUIVER_COMPOSITOR=0 -e QUIVER_PROBE_EXPECT=binary -e QUIVER_PROBE_OUTPUT=/output \
+  -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/alpha-fallback:/output" \
+  quiver-x11-ci bash dev/x11/run-gui.sh make x11-alpha-smoke
+
+printf '\n== %s ==\n' 'Verify simultaneous independent X11 split surfaces'
+for scenario in binary binary-picom alpha fallback; do
+  echo "::group::X11 multi-window $scenario"
+  compositor=0
+  renderer=binary
+  expected=binary
+  case "$scenario" in
+    binary-picom) compositor=1 ;;
+    alpha) compositor=1; renderer=alpha; expected=alpha ;;
+    fallback) renderer=alpha ;;
+  esac
+  output="$RUNNER_TEMP/quiver-x11/multi-$scenario"
+  mkdir -p "$output"
+  chmod 777 "$output"
+  docker run --init --rm -e QUIVER_COMPOSITOR="$compositor" \
+    -e QUIVER_MULTI_RENDERER="$renderer" -e QUIVER_PROBE_EXPECT="$expected" \
+    -e QUIVER_PROBE_OUTPUT=/output \
+    -v "$PWD:/checkout:ro" -v "$output:/output" \
+    quiver-x11-ci bash dev/x11/run-gui.sh make x11-multi-smoke
+  echo "::endgroup::"
+done
+
