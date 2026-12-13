@@ -105,13 +105,11 @@ Lanes compress when the window has insufficient room."
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
   window buffer source targets renderer selected-only calibration last-geometry last-error
-  geometry-key geometry-timer status-function)
+  geometry-key geometry-timer status-function timer refreshing independent)
 
-;; Milestone 1 deliberately has one active overlay at a time.  The session owns
-;; a window (not merely a buffer), so split windows have unambiguous geometry.
-(defvar quiver--session nil)
-(defvar quiver--timer nil)
-(defvar quiver--refreshing nil)
+(defvar quiver--sessions nil
+  "Alist of ordinary windows and their owned drawing sessions.
+Singleton renderer descriptors cannot coexist with other sessions.")
 (defvar quiver--native-updates 0)
 (defvar quiver--native-skips 0)
 
@@ -407,24 +405,40 @@ by buffer position, then require a real glyph rectangle."
                    (list (quiver--clamp quiver-opacity 0.0 1.0)
                          (quiver--clamp quiver-line-width 0.1 20.0))))))
 
-(defun quiver--hide-surface ()
-  "Hide the current session's renderer without releasing its binding."
-  (when-let* ((renderer (and quiver--session
-                             (quiver--session-renderer quiver--session))))
-    (funcall (quiver--renderer-hide renderer))))
+(defun quiver--session-for-window (&optional window)
+  "Return the session belonging to WINDOW, defaulting to selection."
+  (cdr (assq (or window (selected-window)) quiver--sessions)))
 
-(defun quiver--paint (clip curves style flip-y)
-  "Paint CURVES within CLIP using STYLE and coordinate flag FLIP-Y.
-Count whether the native layer changed.  The native side checks actual
-backing scale and layer attachment, not just Lisp geometry.  Older loaded
-modules return t for every update."
-  (let* ((renderer (quiver--session-renderer quiver--session))
-         (status (funcall (quiver--renderer-update renderer)
-                          clip (vconcat curves) style flip-y)))
-    (if (eq status :unchanged)
-        (cl-incf quiver--native-skips)
-      (cl-incf quiver--native-updates))
-    status))
+(defun quiver--current-session ()
+  "Return the selected window's session, or the first pinned session.
+Only interactive diagnostics and developer conveniences use this lookup."
+  (or (quiver--session-for-window) (cdar quiver--sessions)))
+
+(defun quiver--session-owned-p (session)
+  "Whether SESSION still owns its window's registry entry."
+  (and session
+       (eq session (cdr (assq (quiver--session-window session)
+                              quiver--sessions)))))
+
+(defun quiver--hide-surface (&optional session)
+  "Hide SESSION's renderer without releasing its binding."
+  (let ((session (or session (quiver--current-session))))
+    (when (quiver--session-owned-p session)
+      (when-let* ((renderer (quiver--session-renderer session)))
+        (funcall (quiver--renderer-hide renderer))))))
+
+(defun quiver--paint (clip curves style flip-y &optional session)
+  "Paint CURVES within CLIP using STYLE and FLIP-Y for SESSION.
+Count whether the native layer changed."
+  (let ((session (or session (quiver--current-session))))
+    (when (quiver--session-owned-p session)
+      (let* ((renderer (quiver--session-renderer session))
+             (status (funcall (quiver--renderer-update renderer)
+                              clip (vconcat curves) style flip-y)))
+        (if (eq status :unchanged)
+            (cl-incf quiver--native-skips)
+          (cl-incf quiver--native-updates))
+        status))))
 
 (defun quiver--window-valid-p (session)
   "Return non-nil if SESSION still has a usable window and buffer."
@@ -453,17 +467,17 @@ An unknown focus state is not evidence of focus loss."
   "Check SESSION before drawing, hiding or releasing it if necessary.
 Manual sessions remain pinned to their window even when another split is
 selected.  Automatic sessions must still own the current semantic window."
-  (when (eq session quiver--session)
+  (when (quiver--session-owned-p session)
     (cond
      ((not (quiver--window-valid-p session))
-      (quiver-clear)
+      (quiver--clear-session session)
       nil)
      ((or (not (eq (frame-visible-p
                     (window-frame (quiver--session-window session))) t))
           (and (quiver--session-selected-only session)
                (not (quiver--semantic-window-p
                      (quiver--session-window session)))))
-      (quiver--hide-surface)
+      (quiver--hide-surface session)
       (setf (quiver--session-last-geometry session) nil)
       nil)
      (t t))))
@@ -471,7 +485,7 @@ selected.  Automatic sessions must still own the current semantic window."
 (defun quiver--notify-render-status (session err)
   "Notify SESSION's optional owner of a rendering result or ERR.
 Never let an owner callback propagate an error into the renderer."
-  (when (eq session quiver--session)
+  (when (quiver--session-owned-p session)
     (when-let* ((notify (quiver--session-status-function session)))
       (condition-case callback-error
           (funcall notify session err)
@@ -480,140 +494,268 @@ Never let an owner callback propagate an error into the renderer."
 
 (defun quiver--render-failed (session err)
   "Hide failed SESSION and report ERR only while it still owns the surface."
-  (when (eq session quiver--session)
-    (ignore-errors (quiver--hide-surface))
+  (when (quiver--session-owned-p session)
+    (ignore-errors (quiver--hide-surface session))
     (setf (quiver--session-last-geometry session) nil)
     (unless (equal err (quiver--session-last-error session))
       (message "Quiver: %s" (error-message-string err)))
     (setf (quiver--session-last-error session) err)
     (quiver--notify-render-status session err)))
 
+(defun quiver--cancel-redraw (session)
+  "Cancel SESSION's coalesced redraw timer."
+  (when (timerp (quiver--session-timer session))
+    (cancel-timer (quiver--session-timer session)))
+  (setf (quiver--session-timer session) nil))
+
 (defun quiver--refresh (&optional expected)
-  "Update the active overlay after redisplay.
-A delayed callback for EXPECTED must not touch a replacement session."
-  (when (or (null expected) (eq expected quiver--session))
-    (setq quiver--timer nil)
-    (when-let* ((session quiver--session))
-      (let ((quiver--refreshing session))
-        (condition-case err
-            (when (quiver--session-ready-p session)
-              (redisplay t)
-              ;; Redisplay may run hooks that change the window or session.
+  "Update EXPECTED's overlay after redisplay.
+A delayed callback must not touch a replacement or sibling session.
+With no EXPECTED, refresh the current session for developer convenience."
+  (let ((session (or expected (quiver--current-session))))
+    (when (and (quiver--session-owned-p session)
+               (not (quiver--session-refreshing session)))
+      (quiver--cancel-redraw session)
+      (setf (quiver--session-refreshing session) t)
+      (unwind-protect
+          (condition-case err
               (when (quiver--session-ready-p session)
-                (let* ((window (quiver--session-window session))
-                       (edges (window-inside-pixel-edges window))
-                       (width (- (nth 2 edges) (nth 0 edges)))
-                       (height (- (nth 3 edges) (nth 1 edges)))
-                       (clip (quiver--float-vector (nth 0 edges) (nth 1 edges) width height))
-                       (source (quiver--range-rect (quiver--session-source session)
-                                                   window width height))
-                       (limit (max 0 (min 100 quiver-max-arrows)))
-                       (curves (cond
-                                ((or (< width 3) (< height 3)) nil)
-                                ((quiver--session-calibration session)
-                                 (list (quiver--float-vector 20 20 100 20 100 80 160 80)))
-                                ((and source (> limit 0))
-                                 (quiver--route-curves
-                                  source
-                                  (quiver--visible-target-rects
-                                   (quiver--session-targets session) window width height)
-                                  width height limit)))))
-                  (setf (quiver--session-last-geometry session)
-                        (list :clip clip :curves curves :source source))
-                  (let ((status (if curves
-                                    (quiver--paint clip curves
-                                                   (quiver--style (window-frame window))
-                                                   quiver-flip-y)
-                                  (quiver--hide-surface))))
-                    (setf (quiver--session-last-error session) nil)
-                    ;; Asynchronous renderers keep fallback highlights until
-                    ;; their current generation is actually acknowledged.
-                    (unless (eq status :pending)
-                      (quiver--notify-render-status session nil))))))
-          (error (quiver--render-failed session err)))))))
+                (redisplay t)
+                (when (quiver--session-ready-p session)
+                  (with-current-buffer (quiver--session-buffer session)
+                    (let* ((window (quiver--session-window session))
+                           (edges (window-inside-pixel-edges window))
+                           (width (- (nth 2 edges) (nth 0 edges)))
+                           (height (- (nth 3 edges) (nth 1 edges)))
+                           (clip (quiver--float-vector (nth 0 edges) (nth 1 edges)
+                                                       width height))
+                           (source (quiver--range-rect (quiver--session-source session)
+                                                       window width height))
+                           (limit (max 0 (min 100 quiver-max-arrows)))
+                           (curves (cond
+                                    ((or (< width 3) (< height 3)) nil)
+                                    ((quiver--session-calibration session)
+                                     (list (quiver--float-vector
+                                            20 20 100 20 100 80 160 80)))
+                                    ((and source (> limit 0))
+                                     (quiver--route-curves
+                                      source
+                                      (quiver--visible-target-rects
+                                       (quiver--session-targets session) window width height)
+                                      width height limit)))))
+                      (setf (quiver--session-last-geometry session)
+                            (list :clip clip :curves curves :source source))
+                      (let ((status (if curves
+                                        (quiver--paint clip curves
+                                                       (quiver--style (window-frame window))
+                                                       quiver-flip-y session)
+                                      (quiver--hide-surface session))))
+                        (setf (quiver--session-last-error session) nil)
+                        (unless (eq status :pending)
+                          (quiver--notify-render-status session nil)))))))
+            (error (quiver--render-failed session err)))
+        (setf (quiver--session-refreshing session) nil)))))
+
+(defun quiver--queue-session (session)
+  "Coalesce a redraw for SESSION without touching sibling timers."
+  (when (and (quiver--session-owned-p session)
+             (not (quiver--session-refreshing session))
+             (not (timerp (quiver--session-timer session))))
+    (setf (quiver--session-timer session)
+          (run-at-time 0.05 nil #'quiver--refresh session))))
 
 (defun quiver--queue (&rest _)
-  "Coalesce redraw requests outside redisplay-sensitive hooks."
-  (when (and quiver--session (not (eq quiver--refreshing quiver--session))
-             (not (timerp quiver--timer)))
-    (setq quiver--timer (run-at-time 0.05 nil #'quiver--refresh quiver--session))))
+  "Queue each live session after a global editor event."
+  (dolist (entry quiver--sessions)
+    (quiver--queue-session (cdr entry))))
+
+(defun quiver--buffer-changed (&rest _)
+  "Queue only sessions displaying the edited buffer."
+  (dolist (entry quiver--sessions)
+    (let ((session (cdr entry)))
+      (when (eq (current-buffer) (quiver--session-buffer session))
+        (quiver--queue-session session)))))
+
+(defun quiver--window-scrolled (window &rest _)
+  "Queue only the scrolled WINDOW's session."
+  (quiver--queue-session (quiver--session-for-window window)))
 
 (defun quiver--poll-geometry (expected)
   "Queue a geometry pass if EXPECTED's native metrics have changed.
-Only the current session may request a refresh.  A renderer's optional
+Only an owned session may request a refresh.  A renderer's optional
 geometry key is sampled on the Emacs thread, never from a GTK callback."
-  (when (eq expected quiver--session)
+  (when (quiver--session-owned-p expected)
     (when-let* ((renderer (quiver--session-renderer expected))
                 (read-key (quiver--renderer-geometry-key renderer)))
       (condition-case err
           (let ((key (funcall read-key)))
             (unless (equal key (quiver--session-geometry-key expected))
               (setf (quiver--session-geometry-key expected) key)
-              (quiver--queue)))
+              (quiver--queue-session expected)))
         (error (quiver--render-failed expected err))))))
 
 (defun quiver--watch-geometry (session)
   "Watch SESSION only when its renderer exposes independent geometry."
   (when-let* ((renderer (quiver--session-renderer session))
               (read-key (quiver--renderer-geometry-key renderer)))
-    (setf (quiver--session-geometry-key session) (funcall read-key)
-          (quiver--session-geometry-timer session)
-          (run-at-time 0.25 0.25 #'quiver--poll-geometry session))))
+    (let ((key (funcall read-key)))
+      (when (quiver--session-owned-p session)
+        (setf (quiver--session-geometry-key session) key
+              (quiver--session-geometry-timer session)
+              (run-at-time 0.25 0.25 #'quiver--poll-geometry session))))))
 
 (defun quiver--frame-deleted (frame)
-  "Clear the renderer when its owning FRAME is deleted."
-  (when (and quiver--session
-             (let ((window (quiver--session-window quiver--session)))
-               (or (not (window-live-p window)) (eq frame (window-frame window)))))
-    (quiver-clear)))
+  "Retire only sessions whose owning FRAME is being deleted."
+  (quiver--clear-matching
+   (lambda (session)
+     (let ((window (quiver--session-window session)))
+       (or (not (window-live-p window)) (eq frame (window-frame window)))))))
+
+(defun quiver--buffer-deleted ()
+  "Retire sessions displaying the buffer that changes mode or dies."
+  (let ((buffer (current-buffer)))
+    (quiver--clear-matching
+     (lambda (session) (eq buffer (quiver--session-buffer session))))))
 
 (defun quiver--install-hooks (buffer)
-  "Install renderer lifecycle hooks in BUFFER."
+  "Install shared renderer hooks and BUFFER-local lifecycle hooks."
   (with-current-buffer buffer
-    (add-hook 'after-change-functions #'quiver--queue nil t)
-    (add-hook 'kill-buffer-hook #'quiver-clear nil t)
-    (add-hook 'change-major-mode-hook #'quiver-clear nil t))
+    (add-hook 'after-change-functions #'quiver--buffer-changed nil t)
+    (add-hook 'kill-buffer-hook #'quiver--buffer-deleted nil t)
+    (add-hook 'change-major-mode-hook #'quiver--buffer-deleted nil t))
   (add-hook 'post-command-hook #'quiver--queue)
-  (add-hook 'window-scroll-functions #'quiver--queue)
+  (add-hook 'window-scroll-functions #'quiver--window-scrolled)
   (add-hook 'window-size-change-functions #'quiver--queue)
   (add-hook 'window-configuration-change-hook #'quiver--queue)
   (add-hook 'window-state-change-functions #'quiver--queue)
-  (add-function :after after-focus-change-function #'quiver--queue)
+  (unless (advice-function-member-p #'quiver--queue after-focus-change-function)
+    (add-function :after after-focus-change-function #'quiver--queue))
   (add-hook 'delete-frame-functions #'quiver--frame-deleted)
   (add-hook 'kill-emacs-hook #'quiver-clear))
 
-(defun quiver-clear ()
-  "Remove the overlay, release markers, and cancel all session hooks/timers."
-  (interactive)
-  (let ((session quiver--session))
-    (setq quiver--session nil)
-    (when (timerp quiver--timer) (cancel-timer quiver--timer))
-    (setq quiver--timer nil)
+(defun quiver--remove-unused-hooks (buffers)
+  "Remove hooks for retired BUFFERS and the last session, as applicable."
+  (dolist (buffer buffers)
+    (when (and (buffer-live-p buffer)
+               (not (cl-some (lambda (entry)
+                               (eq buffer (quiver--session-buffer (cdr entry))))
+                             quiver--sessions)))
+      (with-current-buffer buffer
+        (remove-hook 'after-change-functions #'quiver--buffer-changed t)
+        (remove-hook 'kill-buffer-hook #'quiver--buffer-deleted t)
+        (remove-hook 'change-major-mode-hook #'quiver--buffer-deleted t))))
+  (unless quiver--sessions
     (remove-hook 'post-command-hook #'quiver--queue)
-    (remove-hook 'window-scroll-functions #'quiver--queue)
+    (remove-hook 'window-scroll-functions #'quiver--window-scrolled)
     (remove-hook 'window-size-change-functions #'quiver--queue)
     (remove-hook 'window-configuration-change-hook #'quiver--queue)
     (remove-hook 'window-state-change-functions #'quiver--queue)
     (remove-function after-focus-change-function #'quiver--queue)
     (remove-hook 'delete-frame-functions #'quiver--frame-deleted)
-    (remove-hook 'kill-emacs-hook #'quiver-clear)
-    (when session
-      (when (timerp (quiver--session-geometry-timer session))
-        (cancel-timer (quiver--session-geometry-timer session)))
-      (setf (quiver--session-geometry-timer session) nil)
-      (let ((buffer (quiver--session-buffer session)))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer
-            (remove-hook 'after-change-functions #'quiver--queue t)
-            (remove-hook 'kill-buffer-hook #'quiver-clear t)
-            (remove-hook 'change-major-mode-hook #'quiver-clear t))))
-      (quiver--free-range (quiver--session-source session))
-      (mapc #'quiver--free-range (quiver--session-targets session))
-      (when-let* ((renderer (quiver--session-renderer session)))
-        (condition-case err
-            (funcall (quiver--renderer-clear renderer))
-          (error (message "Quiver renderer cleanup: %s"
-                          (error-message-string err))))))))
+    (remove-hook 'kill-emacs-hook #'quiver-clear)))
+
+(defun quiver--release-session (session)
+  "Release SESSION's resources after invalidating registry ownership."
+  (quiver--cancel-redraw session)
+  (when (timerp (quiver--session-geometry-timer session))
+    (cancel-timer (quiver--session-geometry-timer session)))
+  (setf (quiver--session-geometry-timer session) nil)
+  (quiver--free-range (quiver--session-source session))
+  (mapc #'quiver--free-range (quiver--session-targets session))
+  (when-let* ((renderer (quiver--session-renderer session)))
+    (condition-case err
+        (funcall (quiver--renderer-clear renderer))
+      (error (message "Quiver renderer cleanup: %s"
+                      (error-message-string err))))))
+
+(defun quiver--clear-matching (predicate)
+  "Retire matching sessions together, then release only their resources."
+  (let (retired retained)
+    (dolist (entry quiver--sessions)
+      (if (funcall predicate (cdr entry))
+          (push (cdr entry) retired)
+        (push entry retained)))
+    ;; Invalidate every retiring owner before running backend callbacks.
+    (setq quiver--sessions (nreverse retained))
+    (quiver--remove-unused-hooks
+     (delete-dups (mapcar #'quiver--session-buffer retired)))
+    (dolist (session retired)
+      (quiver--release-session session))))
+
+(defun quiver--clear-session (session)
+  "Release SESSION if it still owns its window; ignore retired callbacks."
+  (when (quiver--session-owned-p session)
+    (quiver--clear-matching (lambda (candidate) (eq candidate session)))))
+
+;;;###autoload
+(defun quiver-clear ()
+  "Remove all arrow sessions and release their markers and native resources."
+  (interactive)
+  (quiver--clear-matching (lambda (_) t)))
+
+(defun quiver--session-slot-available-p (window descriptor)
+  "Whether WINDOW can acquire DESCRIPTOR without disturbing other sessions.
+Only factory-backed independent renderers may coexist."
+  (and (not (quiver--session-for-window window))
+       (or (null quiver--sessions)
+           (and (quiver--renderer-instantiate descriptor)
+                (cl-every (lambda (entry)
+                            (quiver--session-independent (cdr entry)))
+                          quiver--sessions)))))
+
+(defun quiver--draw-session (window source targets &optional replace-all)
+  "Attach a drawing session to WINDOW for SOURCE and TARGETS.
+When REPLACE-ALL is non-nil, preserve the manual API's replacement
+semantics.  Otherwise never displace any existing owner."
+  (unless (and (window-live-p window) (not (window-minibuffer-p window)))
+    (user-error "Choose a live ordinary window"))
+  (let* ((buffer (window-buffer window))
+         (frame (window-frame window))
+         (descriptor (quiver--prepare-renderer frame quiver--directory))
+         (instantiate (quiver--renderer-instantiate descriptor))
+         source-range target-ranges session ok)
+    (unwind-protect
+        (progn
+          (setq source-range (quiver--make-range source buffer))
+          (dolist (range targets)
+            (push (quiver--make-range range buffer) target-ranges))
+          (unless (or replace-all
+                      (quiver--session-slot-available-p window descriptor))
+            (user-error "Another drawing session owns the native renderer"))
+          (let ((renderer (if instantiate (funcall instantiate frame) descriptor)))
+            (unless (and (quiver--renderer-p renderer)
+                         (or (not instantiate)
+                             (and (not (eq renderer descriptor))
+                                  (not (cl-some
+                                        (lambda (entry)
+                                          (eq renderer
+                                              (quiver--session-renderer (cdr entry))))
+                                        quiver--sessions)))))
+              (error "Renderer factory must return an independent operation set"))
+            (when replace-all (quiver-clear))
+            (setq session
+                  (quiver--session-create :window window :buffer buffer
+                                          :source source-range
+                                          :targets (nreverse target-ranges)
+                                          :renderer renderer
+                                          :independent (and instantiate t)))
+            ;; Register before binding so a partial bind is always released.
+            (push (cons window session) quiver--sessions)
+            (funcall (quiver--renderer-bind renderer) frame)
+            (unless (quiver--session-owned-p session)
+              (error "Drawing session retired during native attachment"))
+            (quiver--install-hooks buffer)
+            (quiver--watch-geometry session)
+            (unless (quiver--session-owned-p session)
+              (error "Drawing session retired during geometry inspection"))
+            (quiver--queue-session session)
+            (setq ok t)
+            session))
+      (unless ok
+        (if session
+            (quiver--clear-session session)
+          (quiver--free-range source-range)
+          (mapc #'quiver--free-range target-ranges))))))
 
 ;;;###autoload
 (defun quiver-draw (window source targets)
@@ -621,41 +763,9 @@ geometry key is sampled on the Emacs thread, never from a GTK callback."
 SOURCE is a nonempty half-open (START . END) buffer range; TARGETS is a list
 of such ranges, all in WINDOW's buffer.  Numeric positions or markers in that
 buffer are accepted.  Ranges track edits via private markers, without changing
-buffer text, undo history or point.  A new call replaces the active overlay.
-Returns the session; `quiver-clear' releases it."
-  (unless (and (window-live-p window) (not (window-minibuffer-p window)))
-    (user-error "Choose a live ordinary window"))
-  (let ((buffer (window-buffer window))
-        (frame (window-frame window))
-        (source-range nil) (target-ranges nil) (ok nil)
-        (renderer nil))
-    (setq renderer (quiver--prepare-renderer frame quiver--directory))
-    ;; Validate and copy new ranges before discarding the previous session.
-    (unwind-protect
-        (progn
-          (setq source-range (quiver--make-range source buffer))
-          (dolist (range targets)
-            (push (quiver--make-range range buffer) target-ranges))
-          (quiver-clear)
-          (setq quiver--session
-                (quiver--session-create :window window :buffer buffer
-                                        :source source-range
-                                        :targets (nreverse target-ranges)
-                                        :renderer renderer))
-          ;; Own the new renderer before binding, so a partially failed
-          ;; attachment is also cleared by the unwind-protect below.
-          (funcall (quiver--renderer-bind renderer) frame)
-          (quiver--install-hooks buffer)
-          (quiver--watch-geometry quiver--session)
-          (quiver--queue)
-          (setq ok t)
-          quiver--session)
-      (unless ok
-        (if (and quiver--session
-                 (eq source-range (quiver--session-source quiver--session)))
-            (quiver-clear)
-          (quiver--free-range source-range)
-          (mapc #'quiver--free-range target-ranges))))))
+buffer text, undo history or point.  A new call replaces all active drawings.
+Return the session; use quiver-clear to release it."
+  (quiver--draw-session window source targets t))
 
 (defun quiver--range-at-point ()
   "Return the active region or symbol range at point, or signal an error."
@@ -674,9 +784,8 @@ Returns the session; `quiver-clear' releases it."
 (defun quiver-add-target ()
   "Add an arrow to the active region or identifier at point."
   (interactive)
-  (let ((session quiver--session))
-    (unless (and session (quiver--window-valid-p session)
-                 (eq (selected-window) (quiver--session-window session)))
+  (let ((session (quiver--session-for-window)))
+    (unless (and session (quiver--window-valid-p session))
       (user-error "Mark a source in this window first"))
     (let ((range (quiver--range-at-point)))
       (unless (or (equal range (quiver--range-positions (quiver--session-source session)))
@@ -685,13 +794,13 @@ Returns the session; `quiver-clear' releases it."
         (setf (quiver--session-targets session)
               (append (quiver--session-targets session)
                       (list (quiver--make-range range (current-buffer))))))
-      (quiver--queue))))
+      (quiver--queue-session session))))
 
 ;;;###autoload
 (defun quiver-renderer-diagnostics ()
   "Report the active renderer's Lisp and native geometry in *Messages*."
   (interactive)
-  (let ((session quiver--session))
+  (let ((session (quiver--current-session)))
     (unless session (user-error "No active arrow session"))
     (let ((info (format "Emacs %s | %s | %s\nRenderer: %s\nFlip Y: %s\nNative: %s\nGeometry: %S\nLast error: %S"
                         emacs-version system-configuration window-system

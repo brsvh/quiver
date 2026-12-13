@@ -53,16 +53,17 @@
          (<= (car quiver-test-x11-target) (point) (cdr quiver-test-x11-target)))))
 
 (defun quiver-test-x11-refresh ()
-  (when (timerp quiver--timer) (cancel-timer quiver--timer))
+  (when-let* ((session (quiver--current-session)))
+            (quiver--cancel-redraw session))
   (quiver--refresh)
-  (unless (and quiver--session (not (quiver--session-last-error quiver--session)))
+  (unless (and (quiver--current-session) (not (quiver--session-last-error (quiver--current-session))))
     (error "Native draw failed: %S"
-           (and quiver--session (quiver--session-last-error quiver--session)))))
+           (and (quiver--current-session) (quiver--session-last-error (quiver--current-session))))))
 
 (defun quiver-test-x11-inspect ()
-  (if quiver--session
+  (if (quiver--current-session)
       (funcall (quiver--renderer-inspect
-                (quiver--session-renderer quiver--session)))
+                (quiver--session-renderer (quiver--current-session))))
     (quiver-x11-inspect)))
 
 (defun quiver-test-x11-step (stage)
@@ -120,7 +121,7 @@
          (run-at-time 0.5 nil #'quiver-test-x11-step 'inspect))
         ('inspect
          (let* ((info (quiver-test-x11-inspect))
-                (geometry (quiver--session-last-geometry quiver--session))
+                (geometry (quiver--session-last-geometry (quiver--current-session)))
                 (clip (plist-get geometry :clip))
                 (curves (plist-get geometry :curves)))
            (unless (and (plist-get info :mapped)
@@ -165,8 +166,8 @@
          (quiver--hide-surface)
          (unless (not (plist-get (quiver-test-x11-inspect) :mapped))
            (error "Native overlay failed to hide"))
-         (when (timerp quiver--timer) (cancel-timer quiver--timer))
-         (setq quiver--timer nil)
+         (when-let* ((session (quiver--current-session)))
+            (quiver--cancel-redraw session))
          (quiver-clear)
          (with-current-buffer quiver-test-x11-buffer (goto-char (point-min)))
          (redisplay t)

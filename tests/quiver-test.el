@@ -71,18 +71,20 @@
       (should (= (point) point-before))
       (should-not (buffer-modified-p)))))
 
+(defun quiver-test--session-registry (session)
+  "Make an isolated registry containing SESSION for a unit test."
+  (list (cons (quiver--session-window session) session)))
+
 (ert-deftest quiver-clear-is-idempotent-and-releases-markers ()
   (with-temp-buffer
     (insert "abc def")
     (let* ((source (quiver--make-range '(1 . 4) (current-buffer)))
            (target (quiver--make-range '(5 . 8) (current-buffer)))
-           (quiver--session (quiver--session-create
-                                     :buffer (current-buffer) :source source :targets (list target)))
-           (quiver--timer nil))
+           (quiver--sessions (quiver-test--session-registry (quiver--session-create
+                                     :buffer (current-buffer) :source source :targets (list target)))))
       (quiver-clear)
       (quiver-clear)
-      (should-not quiver--session)
-      (should-not quiver--timer)
+      (should-not (quiver--current-session))
       (should-not (marker-buffer (quiver--range-start source)))
       (should-not (marker-buffer (quiver--range-end target))))))
 
@@ -113,30 +115,28 @@
              (buffer (current-buffer))
              (source (quiver--make-range '(1 . 4) buffer))
              (target (quiver--make-range '(5 . 8) buffer))
-             (quiver--session (quiver--session-create
+             (quiver--sessions (quiver-test--session-registry (quiver--session-create
                                :window window :buffer buffer
-                               :source source :targets (list target)))
-             (quiver--timer nil))
+                               :source source :targets (list target)))))
         (set-window-buffer window buffer)
-        (should (quiver--window-valid-p quiver--session))
+        (should (quiver--window-valid-p (quiver--current-session)))
         (with-temp-buffer
           (set-window-buffer window (current-buffer))
-          (should-not (quiver--session-ready-p quiver--session))
-          (should-not quiver--session)
+          (should-not (quiver--session-ready-p (quiver--current-session)))
+          (should-not (quiver--current-session))
           (should-not (marker-buffer (quiver--range-start source)))
           (should-not (marker-buffer (quiver--range-end target))))))))
 
 (ert-deftest quiver-renderer-ignores-retired-redraw ()
   (let* ((old (quiver--session-create))
-         (new (quiver--session-create))
-         (quiver--session new)
-         (quiver--timer (run-at-time 3600 nil #'ignore)))
+         (new (quiver--session-create :timer (run-at-time 3600 nil #'ignore)))
+         (quiver--sessions (list (cons nil new))))
     (unwind-protect
-        (let ((timer quiver--timer))
+        (let ((timer (quiver--session-timer new)))
           (quiver--refresh old)
-          (should (eq quiver--session new))
-          (should (eq quiver--timer timer)))
-      (cancel-timer quiver--timer))))
+          (should (eq (quiver--current-session) new))
+          (should (eq (quiver--session-timer new) timer)))
+      (quiver--cancel-redraw new))))
 
 (ert-deftest quiver-geometry-watch-queues-only-changed-current-session ()
   (let* ((key '(t t 800 600 1 0))
@@ -144,11 +144,10 @@
                                             :geometry-key (lambda () key)))
          (session (quiver--session-create :renderer renderer))
          (retired (quiver--session-create :renderer renderer))
-         (quiver--session session)
-         (quiver--timer nil)
+         (quiver--sessions (quiver-test--session-registry session))
          (queued 0))
     (unwind-protect
-        (cl-letf (((symbol-function 'quiver--queue)
+        (cl-letf (((symbol-function 'quiver--queue-session)
                    (lambda (&rest _) (cl-incf queued))))
           (quiver--watch-geometry session)
           (should (timerp (quiver--session-geometry-timer session)))
@@ -183,7 +182,7 @@
                    :renderer renderer
                    :status-function (lambda (owner err)
                                       (push (cons owner err) notifications))))
-         (quiver--session session))
+         (quiver--sessions (quiver-test--session-registry session)))
     (unwind-protect
         (progn
           (quiver--poll-geometry session)
@@ -196,7 +195,7 @@
 (ert-deftest quiver-geometry-watch-is-opt-in ()
   (let* ((renderer (quiver--renderer-create :name 'test :clear #'ignore))
          (session (quiver--session-create :renderer renderer))
-         (quiver--session session))
+         (quiver--sessions (quiver-test--session-registry session)))
     (quiver--watch-geometry session)
     (should-not (quiver--session-geometry-timer session))
     (quiver-clear)))
@@ -207,24 +206,24 @@
       (let* ((first (selected-window))
              (buffer (current-buffer))
              (second (split-window-below))
-             (quiver--session (quiver--session-create
-                               :window first :buffer buffer))
+             (quiver--sessions (quiver-test--session-registry (quiver--session-create
+                               :window first :buffer buffer)))
              (hidden 0))
         (set-window-buffer first buffer)
         (set-window-buffer second buffer)
         (select-window second)
         (cl-letf (((symbol-function 'quiver--hide-surface)
-                   (lambda () (cl-incf hidden))))
-          (should (quiver--session-ready-p quiver--session))
-          (setf (quiver--session-selected-only quiver--session) t)
-          (should-not (quiver--session-ready-p quiver--session))
+                   (lambda (&optional _) (cl-incf hidden))))
+          (should (quiver--session-ready-p (quiver--current-session)))
+          (setf (quiver--session-selected-only (quiver--current-session)) t)
+          (should-not (quiver--session-ready-p (quiver--current-session)))
           (should (= hidden 1))
-          (should quiver--session))))))
+          (should (quiver--current-session)))))))
 
 (ert-deftest quiver-paint-counts-native-updates-and-skips ()
   (let ((quiver--native-updates 0)
         (quiver--native-skips 0)
-        (quiver--session (quiver--session-create :renderer quiver--ns-renderer))
+        (quiver--sessions (quiver-test--session-registry (quiver--session-create :renderer quiver--ns-renderer)))
         (outcomes '(t :unchanged t)))
     (cl-letf (((symbol-function 'quiver-native-update)
                (lambda (&rest _) (pop outcomes))))
@@ -387,13 +386,12 @@
                        :hide (lambda () (push 'hide events))
                        :clear (lambda () (push 'clear events))))
              (quiver--renderers (list (cons (window-system) backend)))
-             (quiver--session nil)
-             (quiver--timer nil))
+             (quiver--sessions nil))
         (set-window-buffer window (current-buffer))
         (unwind-protect
             (progn
               (quiver-draw window '(1 . 4) '((5 . 8)))
-              (should (eq backend (quiver--session-renderer quiver--session)))
+              (should (eq backend (quiver--session-renderer (quiver--current-session))))
               ;; The session continues to own its original backend even
               ;; if the registry changes after binding.
               (setq quiver--renderers nil)
@@ -416,15 +414,13 @@
                        :bind (lambda (_) (error "Partial bind"))
                        :clear (lambda () (cl-incf cleared))))
              (quiver--renderers (list (cons (window-system) backend)))
-             (quiver--session nil)
-             (quiver--timer nil))
+             (quiver--sessions nil))
         (set-window-buffer window (current-buffer))
         (unwind-protect
             (progn
               (should-error (quiver-draw window '(1 . 4) '((5 . 8))))
               (should (= cleared 1))
-              (should-not quiver--session)
-              (should-not quiver--timer))
+              (should-not (quiver--current-session)))
           (quiver-clear))))))
 
 (ert-deftest quiver-renderer-unsupported-frame-does-not-retire-live-session ()
@@ -436,13 +432,12 @@
              (old (quiver--session-create :window window :buffer (current-buffer)
                                           :renderer backend))
              (quiver--renderers nil)
-             (quiver--session old)
-             (quiver--timer nil))
+             (quiver--sessions (quiver-test--session-registry old)))
         (set-window-buffer window (current-buffer))
         (unwind-protect
             (progn
               (should-error (quiver-draw window '(1 . 4) '((5 . 8))) :type 'user-error)
-              (should (eq old quiver--session)))
+              (should (eq old (quiver--current-session))))
           (quiver-clear))))))
 
 ;; Load the optional Lisp adapter explicitly for protocol-only unit tests.

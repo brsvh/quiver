@@ -122,8 +122,8 @@
               (json-serialize
                (list :active (if state t :false)
                      :ready (if (and state (quiver--controller-native-ready state)) t :false)
-                     :backend (if (and quiver--session (quiver--session-renderer quiver--session))
-                                  (symbol-name (quiver--renderer-name (quiver--session-renderer quiver--session)))
+                     :backend (if (and (quiver--current-session) (quiver--session-renderer (quiver--current-session)))
+                                  (symbol-name (quiver--renderer-name (quiver--session-renderer (quiver--current-session))))
                                 "")
                      :overlays (if state (length (quiver--controller-overlays state)) 0)
                      :requests quiver--requests

@@ -4,7 +4,7 @@ all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
 test:
-	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -L examples -l tests/quiver-test.el -l tests/quiver-win32-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-lsp-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
+	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -L examples -l tests/quiver-test.el -l tests/quiver-sessions-test.el -l tests/quiver-win32-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-lsp-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
 
 byte-compile:
 	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver-renderer.el quiver.el quiver-x11-alpha.el quiver-win32.el quiver-mode.el quiver-build.el quiver-lsp.el quiver-eglot.el quiver-lsp-mode.el quiver-elisp.el

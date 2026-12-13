@@ -420,9 +420,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
     (ignore-errors (funcall cancel)))
   (mapc #'delete-overlay (quiver--controller-overlays state))
   (setf (quiver--controller-overlays state) nil)
-  (when (and (quiver--controller-renderer state)
-             (eq (quiver--controller-renderer state) quiver--session))
-    (quiver-clear))
+  (quiver--clear-session (quiver--controller-renderer state))
   (setf (quiver--controller-renderer state) nil
         (quiver--controller-native-ready state) nil))
 
@@ -516,7 +514,7 @@ do not start a recovery timer."
 (defun quiver--schedule-native-retry (state)
   "Retry STATE with bounded exponential backoff and no provider request."
   (when (and (quiver--controller-owned-p state)
-             (not quiver--session)
+             (null quiver--sessions)
              (quiver--native-retryable-p state)
              (not (timerp (quiver--controller-retry-timer state))))
     (let ((delay (min 15.0 (* 2 (or (quiver--controller-retry-delay state) .25)))))
@@ -528,7 +526,7 @@ do not start a recovery timer."
   "Receive native SESSION's update result for its owning controller STATE.
 A retired controller or session must never clear a newer surface."
   (when (and (quiver--controller-owned-p state)
-             (eq session quiver--session)
+             (quiver--session-owned-p session)
              (eq session (quiver--controller-renderer state))
              ;; A successful steady-state repaint needs no semantic snapshot.
              (or err (not (quiver--controller-native-ready state))))
@@ -539,7 +537,7 @@ A retired controller or session must never clear a newer surface."
             (setf (quiver--controller-renderer state) nil
                   (quiver--controller-native-ready state) nil
                   (quiver--controller-render-error state) err)
-            (quiver-clear)
+            (quiver--clear-session session)
             (quiver--sync-highlights state)
             (quiver--schedule-native-retry state))
         (unless (quiver--controller-native-ready state)
@@ -559,8 +557,8 @@ A retired controller or session must never clear a newer surface."
       (when (and (eq (quiver-query-window query) (selected-window))
                  (eq quiver-backend 'auto) definition references)
         (condition-case err
-            (let ((session (quiver-draw (quiver-query-window query)
-                                        definition references)))
+            (let ((session (quiver--draw-session (quiver-query-window query)
+                                                 definition references)))
               (setf (quiver--session-selected-only session) t
                     (quiver--session-status-function session)
                     (lambda (owner failure)
@@ -575,7 +573,7 @@ A retired controller or session must never clear a newer surface."
 Do not replace a manual drawing or another controller's native session."
   (quiver--cancel-native-retry state)
   (when (and (quiver--binding-current-p state)
-             (not quiver--session)
+             (null quiver--sessions)
              (quiver--native-retryable-p state))
     (quiver--try-native state)))
 

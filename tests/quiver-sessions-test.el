@@ -1,0 +1,146 @@
+;;; quiver-sessions-test.el --- Drawing ownership tests -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
+(require 'ert)
+(require 'quiver)
+
+(defun quiver-test--independent-renderer (record &optional fail)
+  "Make a fresh renderer descriptor recording calls with RECORD.
+FAIL is an optional predicate of the instance ID."
+  (let ((next-id 0))
+    (quiver--renderer-create
+     :name 'test :load #'ignore
+     :instantiate
+     (lambda (_frame)
+       (let ((id (cl-incf next-id)))
+         (quiver--renderer-create
+          :name 'test
+          :bind (lambda (_) (funcall record 'bind id)
+                  (when (and fail (funcall fail id)) (error "Partial bind")))
+          :update (lambda (&rest _) (funcall record 'update id) t)
+          :hide (lambda () (funcall record 'hide id))
+          :clear (lambda () (funcall record 'clear id))
+          :geometry-key (lambda () id)))))))
+
+(ert-deftest quiver-sessions-isolate-rendering-and-redraw-timers ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "abc def ghi")
+      (let* ((first (selected-window))
+             (second (split-window-below))
+             (events nil)
+             (quiver--sessions nil)
+             (descriptor (quiver-test--independent-renderer
+                          (lambda (&rest event) (push event events))))
+             (quiver--renderers (list (cons (window-system) descriptor))))
+        (set-window-buffer first (current-buffer))
+        (set-window-buffer second (current-buffer))
+        (unwind-protect
+            (let* ((a (quiver--draw-session first '(1 . 4) '((5 . 8))))
+                   (b (quiver--draw-session second '(5 . 8) '((9 . 12))))
+                   (b-timer (quiver--session-timer b))
+                   (b-watch (quiver--session-geometry-timer b))
+                   (a-source (quiver--session-source a))
+                   (b-source (quiver--session-source b)))
+              (should (eq a (quiver--session-for-window first)))
+              (should (eq b (quiver--session-for-window second)))
+              (should-not (eq (quiver--session-renderer a)
+                              (quiver--session-renderer b)))
+              (should (timerp b-timer))
+              (should (timerp b-watch))
+              (should-not (eq b-timer (quiver--session-timer a)))
+              (should-not (eq b-watch (quiver--session-geometry-timer a)))
+              (quiver--paint [0.0 0.0 600.0 200.0] '([0.0])
+                             [0.0 1.0 1.0 1.0 1.0] nil a)
+              (quiver--paint [0.0 200.0 600.0 200.0] '([0.0])
+                             [0.0 1.0 1.0 1.0 1.0] nil b)
+              (should (member '(update 1) events))
+              (should (member '(update 2) events))
+              (quiver--clear-session a)
+              (should-not (quiver--session-owned-p a))
+              (should-not (quiver--session-timer a))
+              (should-not (quiver--session-geometry-timer a))
+              (should-not (marker-buffer (quiver--range-start a-source)))
+              (should (marker-buffer (quiver--range-start b-source)))
+              (should (eq b-timer (quiver--session-timer b)))
+              (should (eq b-watch (quiver--session-geometry-timer b)))
+              (should (memq #'quiver--buffer-changed after-change-functions))
+              (should (memq #'quiver--queue post-command-hook))
+              (let ((before (copy-tree events)))
+                (quiver--refresh a)
+                (quiver--poll-geometry a)
+                (quiver--render-failed a '(error "Late failure"))
+                (quiver--clear-session a)
+                (should (equal before events)))
+              (should (= 1 (cl-count '(clear 1) events :test #'equal)))
+              (should-not (member '(clear 2) events))
+              (quiver-clear)
+              (should-not quiver--sessions)
+              (should-not (marker-buffer (quiver--range-start b-source)))
+              (should-not (memq #'quiver--buffer-changed after-change-functions))
+              (should-not (memq #'quiver--queue post-command-hook))
+              (should (= 1 (cl-count '(clear 2) events :test #'equal))))
+          (quiver-clear))))))
+
+(ert-deftest quiver-sessions-partial-bind-and-window-deletion-isolate-sibling ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "abc def ghi")
+      (let* ((first (selected-window))
+             (second (split-window-below))
+             (events nil)
+             (quiver--sessions nil)
+             (descriptor (quiver-test--independent-renderer
+                          (lambda (&rest event) (push event events))
+                          (lambda (id) (= id 2))))
+             (quiver--renderers (list (cons (window-system) descriptor))))
+        (set-window-buffer first (current-buffer))
+        (set-window-buffer second (current-buffer))
+        (unwind-protect
+            (let ((a (quiver--draw-session first '(1 . 4) '((5 . 8)))))
+              (should-error (quiver--draw-session second '(5 . 8) '((9 . 12))))
+              (should (eq a (quiver--session-for-window first)))
+              (should-not (quiver--session-for-window second))
+              (should (member '(clear 2) events))
+              (should-not (member '(clear 1) events))
+              (let ((b (quiver--draw-session second '(5 . 8) '((9 . 12)))))
+                (delete-window second)
+                (should-not (quiver--session-ready-p b))
+                (should-not (quiver--session-owned-p b))
+                (should (quiver--session-owned-p a))
+                (should (member '(clear 3) events))
+                (should-not (member '(clear 1) events))))
+          (quiver-clear))))))
+
+(ert-deftest quiver-sessions-guard-singleton-and-preserve-manual-replacement ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "abc def ghi")
+      (let* ((first (selected-window))
+             (second (split-window-below))
+             (quiver--sessions nil)
+             (binds 0)
+             (clears 0)
+             (singleton (quiver--renderer-create
+                         :name 'test :load #'ignore
+                         :bind (lambda (_) (cl-incf binds))
+                         :clear (lambda () (cl-incf clears))))
+             (quiver--renderers (list (cons (window-system) singleton))))
+        (set-window-buffer first (current-buffer))
+        (set-window-buffer second (current-buffer))
+        (unwind-protect
+            (let ((a (quiver--draw-session first '(1 . 4) '((5 . 8)))))
+              (should-not (quiver--session-independent a))
+              (should-error (quiver--draw-session second '(5 . 8) '((9 . 12)))
+                            :type 'user-error)
+              (should (= binds 1))
+              (should (= clears 0))
+              (let ((b (quiver-draw second '(5 . 8) '((9 . 12)))))
+                (should-not (quiver--session-owned-p a))
+                (should (quiver--session-owned-p b))
+                (should (= binds 2))
+                (should (= clears 1))
+                (quiver--clear-session a)
+                (should (= clears 1))))
+          (quiver-clear))))))
+
+;;; quiver-sessions-test.el ends here

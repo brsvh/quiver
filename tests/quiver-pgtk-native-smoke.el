@@ -117,11 +117,12 @@
          (<= (car quiver-pgtk-test-target) (point) (cdr quiver-pgtk-test-target)))))
 
 (defun quiver-pgtk-test-refresh ()
-  (when (timerp quiver--timer) (cancel-timer quiver--timer))
+  (when-let* ((session (quiver--current-session)))
+            (quiver--cancel-redraw session))
   (quiver--refresh)
-  (unless (and quiver--session (not (quiver--session-last-error quiver--session)))
+  (unless (and (quiver--current-session) (not (quiver--session-last-error (quiver--current-session))))
     (error "Native PGTK draw failed: %S"
-           (and quiver--session (quiver--session-last-error quiver--session)))))
+           (and (quiver--current-session) (quiver--session-last-error (quiver--current-session))))))
 
 (defun quiver-pgtk-test-next (stage)
   ;; Redisplay delivers real window lifecycle hooks. Do not invoke the
@@ -131,17 +132,17 @@
 
 (defun quiver-pgtk-test-assert-drawn (window)
   (let* ((info (quiver-pgtk-inspect))
-         (geometry (and quiver--session
-                        (quiver--session-last-geometry quiver--session)))
+         (geometry (and (quiver--current-session)
+                        (quiver--session-last-geometry (quiver--current-session))))
          (edges (window-inside-pixel-edges window))
          (expected (quiver--float-vector
                     (nth 0 edges) (nth 1 edges)
                     (- (nth 2 edges) (nth 0 edges))
                     (- (nth 3 edges) (nth 1 edges)))))
-    (unless (and quiver--session
-                 (eq (quiver--session-window quiver--session) window)
-                 (eq (quiver--session-renderer quiver--session) quiver--pgtk-renderer)
-                 (not (quiver--session-last-error quiver--session))
+    (unless (and (quiver--current-session)
+                 (eq (quiver--session-window (quiver--current-session)) window)
+                 (eq (quiver--session-renderer (quiver--current-session)) quiver--pgtk-renderer)
+                 (not (quiver--session-last-error (quiver--current-session)))
                  (plist-get info :bound)
                  (plist-get info :active)
                  (> (plist-get info :paints) 0)
@@ -152,7 +153,7 @@
 
 (defun quiver-pgtk-test-assert-cleared ()
   (let ((info (quiver-pgtk-inspect)))
-    (when (or quiver--session (plist-get info :bound) (plist-get info :active))
+    (when (or (quiver--current-session) (plist-get info :bound) (plist-get info :active))
       (error "Retired window left native state: %S" info))))
 
 (defun quiver-pgtk-test-step (stage)
@@ -240,7 +241,7 @@
          (run-at-time 0.5 nil #'quiver-pgtk-test-step 'inspect))
         ('inspect
          (let* ((info (quiver-pgtk-inspect))
-                (geometry (quiver--session-last-geometry quiver--session))
+                (geometry (quiver--session-last-geometry (quiver--current-session)))
                 (clip (plist-get geometry :clip))
                 (curves (plist-get geometry :curves)))
            (unless (and (plist-get info :active) (> (plist-get info :paints) 0)
@@ -322,8 +323,8 @@
          (let ((info (quiver-pgtk-inspect)))
            (unless (and (not (pos-visible-in-window-p
                               (car quiver-pgtk-test-source) quiver-pgtk-test-left))
-                        quiver--session
-                        (not (quiver--session-last-error quiver--session))
+                        (quiver--current-session)
+                        (not (quiver--session-last-error (quiver--current-session)))
                         (plist-get info :bound)
                         (not (plist-get info :active)))
              (error "Scroll left stale arrows or lost binding: %S" info)))
@@ -409,7 +410,7 @@
          (quiver-pgtk-test-next 'frame-hidden))
         ('frame-hidden
          (let ((info (quiver-pgtk-inspect)))
-           (unless (and quiver--session
+           (unless (and (quiver--current-session)
                         (not (frame-visible-p quiver-pgtk-test-second-frame))
                         (plist-get info :bound)
                         (not (plist-get info :active)))
@@ -442,7 +443,7 @@
          (quiver-pgtk-test-next 'native-bound))
         ('native-bound
          (let ((info (quiver-pgtk-inspect)))
-           (unless (and (not quiver--session)
+           (unless (and (not (quiver--current-session))
                         (plist-get info :bound) (plist-get info :active)
                         (> (plist-get info :paints) 0))
              (error "Expected independent native binding: %S" info)))
@@ -476,15 +477,15 @@
          (quiver-pgtk-test-next 'semantic-drawn))
         ('semantic-drawn
          (quiver-pgtk-test-assert-drawn quiver-pgtk-test-left)
-         (unless (and (quiver--session-selected-only quiver--session)
+         (unless (and (quiver--session-selected-only (quiver--current-session))
                       (quiver--controller-for-window)
-                      (eq (quiver--controller-renderer (quiver--controller-for-window)) quiver--session))
+                      (eq (quiver--controller-renderer (quiver--controller-for-window)) (quiver--current-session)))
            (error "Semantic auto backend did not own the native drawing"))
          (unless (and (quiver--controller-native-ready (quiver--controller-for-window))
                       (not (quiver--controller-overlays (quiver--controller-for-window))))
            (error "Native rendering did not retire the temporary highlights"))
          (setq quiver-pgtk-test-recovery-state (quiver--controller-for-window)
-               quiver-pgtk-test-recovery-session quiver--session
+               quiver-pgtk-test-recovery-session (quiver--current-session)
                quiver-pgtk-test-recovery-result (quiver--controller-result (quiver--controller-for-window))
                quiver-pgtk-test-recovery-deadline (+ (float-time) 10))
          ;; Remove the real native binding underneath the live Lisp session.
@@ -495,7 +496,7 @@
         ('semantic-fallback
          (unless (eq (quiver--controller-for-window) quiver-pgtk-test-recovery-state)
            (error "Native loss retired the semantic result"))
-         (if (and (not quiver--session)
+         (if (and (not (quiver--current-session))
                   (quiver--controller-render-error (quiver--controller-for-window))
                   (= 2 (length (quiver--controller-overlays (quiver--controller-for-window))))
                   (timerp (quiver--controller-retry-timer (quiver--controller-for-window))))
@@ -509,8 +510,8 @@
         ('semantic-recovered
          (unless (eq (quiver--controller-for-window) quiver-pgtk-test-recovery-state)
            (error "Recovery replaced the semantic controller"))
-         (if (and quiver--session
-                  (not (eq quiver--session quiver-pgtk-test-recovery-session))
+         (if (and (quiver--current-session)
+                  (not (eq (quiver--current-session) quiver-pgtk-test-recovery-session))
                   (quiver--controller-native-ready (quiver--controller-for-window))
                   (plist-get (quiver-pgtk-inspect) :active)
                   (> (plist-get (quiver-pgtk-inspect) :paints) 0))

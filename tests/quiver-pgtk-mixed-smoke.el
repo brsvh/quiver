@@ -36,16 +36,16 @@
 
 (defun quiver-mixed-ready (scale)
   (let* ((info (quiver-pgtk-inspect))
-         (geometry (and quiver--session (quiver--session-last-geometry quiver--session)))
+         (geometry (and (quiver--current-session) (quiver--session-last-geometry (quiver--current-session))))
          (edges (window-inside-pixel-edges quiver-mixed-window))
          (expected (quiver--float-vector
                     (nth 0 edges) (nth 1 edges)
                     (- (nth 2 edges) (nth 0 edges))
                     (- (nth 3 edges) (nth 1 edges)))))
-    (and (eq quiver--session quiver-mixed-session)
-         quiver--session
-         (not (quiver--session-last-error quiver--session))
-         (eq quiver--pgtk-renderer (quiver--session-renderer quiver--session))
+    (and (eq (quiver--current-session) quiver-mixed-session)
+         (quiver--current-session)
+         (not (quiver--session-last-error (quiver--current-session)))
+         (eq quiver--pgtk-renderer (quiver--session-renderer (quiver--current-session)))
          (plist-get info :bound)
          (plist-get info :active)
          (= scale (plist-get info :scale))
@@ -62,7 +62,7 @@
       (run-at-time .25 nil #'quiver-mixed-step stage)
     (error "Timed out at %S: %S, monitors=%S, geometry=%S"
            stage (quiver-pgtk-inspect) (display-monitor-attributes-list)
-           (and quiver--session (quiver--session-last-geometry quiver--session)))))
+           (and (quiver--current-session) (quiver--session-last-geometry (quiver--current-session))))))
 
 (defun quiver-mixed-step (stage)
   (condition-case err
@@ -150,7 +150,7 @@
          (run-at-time .75 nil #'quiver-mixed-step 'cleared))
         ('cleared
          (quiver-mixed-shot "cleared")
-         (when (or quiver--session (plist-get (quiver-pgtk-inspect) :bound))
+         (when (or (quiver--current-session) (plist-get (quiver-pgtk-inspect) :bound))
            (error "Mixed-DPI drawing session was not released"))
          (quiver-mixed-log "%s"
            (quiver-mixed-run "python3" "tests/quiver-pgtk-mixed-pixels.py" quiver-mixed-output))

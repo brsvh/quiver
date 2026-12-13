@@ -11,7 +11,8 @@
 (defun quiver-demo-refresh ()
   "Force a redraw of the active session."
   (interactive)
-  (when (timerp quiver--timer) (cancel-timer quiver--timer))
+  (when-let* ((session (quiver--current-session)))
+            (quiver--cancel-redraw session))
   (quiver--refresh))
 
 (defun quiver-demo-flip-y ()
@@ -24,9 +25,9 @@
 (defun quiver-demo-calibrate ()
   "Toggle a fixed-coordinate curve independent of text geometry."
   (interactive)
-  (unless quiver--session (user-error "No active arrow session"))
-  (setf (quiver--session-calibration quiver--session)
-        (not (quiver--session-calibration quiver--session)))
+  (unless (quiver--current-session) (user-error "No active arrow session"))
+  (setf (quiver--session-calibration (quiver--current-session))
+        (not (quiver--session-calibration (quiver--current-session))))
   (quiver-demo-refresh))
 
 (defun quiver-demo ()

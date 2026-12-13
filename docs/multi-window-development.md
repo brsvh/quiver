@@ -55,3 +55,12 @@ other eligible windows.
 Multiple simultaneously focused top-level frames are a separate
 extension. The first target is multiple ordinary windows in one
 focused frame, not an uncontrolled expansion to every open frame.
+
+### Drawing session milestone
+
+The Lisp drawing registry and per-session redraw/geometry timers replace the
+single drawing owner. The public manual draw still replaces all existing
+arrows. Internal attachment is non-destructive and accepts concurrent
+sessions only when their renderer descriptor provides an independent
+instance factory. Existing native backends remain singleton descriptors
+until individually migrated; selected-window policy is unchanged.

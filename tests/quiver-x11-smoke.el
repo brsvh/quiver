@@ -37,13 +37,14 @@
               (redisplay t)
               (sit-for 0.1)
               (quiver-draw window '(1 . 4) '((5 . 8)))
-              (when (timerp quiver--timer) (cancel-timer quiver--timer))
+              (when-let* ((session (quiver--current-session)))
+            (quiver--cancel-redraw session))
               (quiver--refresh)
               (unless (and geometry
                            (> (length (nth 1 geometry)) 0)
-                           (not (quiver--session-last-error quiver--session)))
+                           (not (quiver--session-last-error (quiver--current-session))))
                 (error "No visible X11 arrow geometry: %S"
-                       (quiver--session-last-geometry quiver--session)))
+                       (quiver--session-last-geometry (quiver--current-session))))
               (quiver--hide-surface)
               (quiver-clear)
               (unless (equal (reverse events) '(load bind update hide clear))
