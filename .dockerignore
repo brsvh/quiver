@@ -7,3 +7,5 @@
 .quiver-build.*
 quiver-autoloads.el
 quiver-pkg.el
+
+quiver-x11-alpha-helper

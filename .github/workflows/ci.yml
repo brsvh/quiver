@@ -128,6 +128,32 @@ jobs:
           docker run --init --rm -e QUIVER_COMPOSITOR=1 -e QUIVER_PROBE_OUTPUT=/output \
             -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/composited:/output" \
             quiver-x11-ci bash dev/x11/run-gui.sh make x11-native-smoke
+      - name: Validate independent ARGB surface
+        run: |
+          mkdir -p "$RUNNER_TEMP/quiver-x11/argb"
+          chmod 777 "$RUNNER_TEMP/quiver-x11/argb"
+          docker run --init --rm -e QUIVER_COMPOSITOR=1 \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/argb:/output" \
+            quiver-x11-ci bash dev/x11/run-gui.sh python3 dev/x11/alpha-probe.py --output /output
+      - name: Validate autonomous ARGB window lifecycle
+        run: |
+          mkdir -p "$RUNNER_TEMP/quiver-x11/argb-lifecycle"
+          chmod 777 "$RUNNER_TEMP/quiver-x11/argb-lifecycle"
+          docker run --init --rm -e QUIVER_COMPOSITOR=1 \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/argb-lifecycle:/output" \
+            quiver-x11-ci bash dev/x11/run-gui.sh python3 dev/x11/alpha-tracker.py --output /output
+      - name: Exercise compiled ARGB helper on real Emacs
+        run: |
+          mkdir -p "$RUNNER_TEMP/quiver-x11/alpha-emacs" "$RUNNER_TEMP/quiver-x11/alpha-fallback"
+          chmod 777 "$RUNNER_TEMP/quiver-x11/alpha-emacs" "$RUNNER_TEMP/quiver-x11/alpha-fallback"
+          docker run --init --rm -e QUIVER_COMPOSITOR=1 -e QUIVER_PROBE_OUTPUT=/output \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/alpha-emacs:/output" \
+            quiver-x11-ci bash dev/x11/run-gui.sh make x11-alpha-smoke
+      - name: Verify ARGB opt-in falls back without compositor
+        run: |
+          docker run --init --rm -e QUIVER_COMPOSITOR=0 -e QUIVER_PROBE_EXPECT=binary -e QUIVER_PROBE_OUTPUT=/output \
+            -v "$PWD:/checkout:ro" -v "$RUNNER_TEMP/quiver-x11/alpha-fallback:/output" \
+            quiver-x11-ci bash dev/x11/run-gui.sh make x11-alpha-smoke
       - name: Save native X11 evidence
         if: always()
         uses: actions/upload-artifact@v7.0.2

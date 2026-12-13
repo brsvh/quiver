@@ -14,4 +14,5 @@ services:
       - ../..:/checkout:ro
     environment:
       QUIVER_COMPOSITOR: ${QUIVER_COMPOSITOR:-1}
+      QUIVER_X11_ALPHA: ${QUIVER_X11_ALPHA:-0}
     shm_size: 256m

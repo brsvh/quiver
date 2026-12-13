@@ -25,6 +25,9 @@
 
 (require 'cl-lib)
 
+(defvar quiver-x11-rendering)
+(declare-function quiver--x11-alpha-backend "quiver-x11-alpha" ())
+
 (declare-function quiver-native-bind "quiver-native" (title))
 (declare-function quiver-native-update "quiver-native" (clip curves style flip-y))
 (declare-function quiver-native-hide "quiver-native" ())
@@ -147,6 +150,13 @@ Do not touch the currently attached surface."
     (unless renderer
       (user-error "Quiver has no graphical renderer for %s"
                   (or (window-system frame) "terminal frames")))
+    ;; Keep the registered child adapter unchanged, including for tests and
+    ;; callers that substitute another renderer.  Load the optional helper
+    ;; adapter only when explicitly requested for a real X11 session.
+    (when (and (eq renderer quiver--x11-renderer)
+               (eq quiver-x11-rendering 'alpha)
+               (require 'quiver-x11-alpha nil t))
+      (setq renderer (quiver--x11-alpha-backend)))
     (funcall (quiver--renderer-load renderer) frame directory)
     renderer))
 

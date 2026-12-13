@@ -5,6 +5,7 @@
 
 (defvar quiver-test-x11-output (or (getenv "QUIVER_PROBE_OUTPUT")
                                   (make-temp-file "quiver-x11-" t)))
+(defvar quiver-test-x11-expect 'binary)
 (defvar quiver-test-x11-parent nil)
 (defvar quiver-test-x11-buffer nil)
 (defvar quiver-test-x11-source nil)
@@ -58,6 +59,12 @@
     (error "Native draw failed: %S"
            (and quiver--session (quiver--session-last-error quiver--session)))))
 
+(defun quiver-test-x11-inspect ()
+  (if quiver--session
+      (funcall (quiver--renderer-inspect
+                (quiver--session-renderer quiver--session)))
+    (quiver-x11-inspect)))
+
 (defun quiver-test-x11-step (stage)
   (condition-case err
       (pcase stage
@@ -68,7 +75,7 @@
          (setq quiver-test-x11-parent (selected-frame)
                quiver-test-x11-buffer (get-buffer-create "*Quiver X11 native smoke*")
                quiver-line-width 3.0
-               quiver-opacity 1.0)
+               quiver-opacity (if (eq quiver-test-x11-expect 'alpha) 0.65 1.0))
          (modify-frame-parameters quiver-test-x11-parent
                                   '((name . "Quiver X11 native smoke")
                                     (menu-bar-lines . 0) (tool-bar-lines . 0)
@@ -112,16 +119,19 @@
          (quiver-test-x11-refresh)
          (run-at-time 0.5 nil #'quiver-test-x11-step 'inspect))
         ('inspect
-         (let* ((info (quiver-x11-inspect))
+         (let* ((info (quiver-test-x11-inspect))
                 (geometry (quiver--session-last-geometry quiver--session))
                 (clip (plist-get geometry :clip))
                 (curves (plist-get geometry :curves)))
            (unless (and (plist-get info :mapped)
-                        (> (plist-get info :rectangles) 0)
+                        (eq (plist-get info :opacity-mode) quiver-test-x11-expect)
+                        (or (eq quiver-test-x11-expect 'alpha)
+                            (> (plist-get info :rectangles) 0))
                         (= (plist-get info :input-rectangles) 0)
                         (= (length curves) 1))
              (error "Unexpected native surface: %S / %S" info geometry))
-           (when (and (= (plist-get info :parent-depth) 32)
+           (when (and (eq quiver-test-x11-expect 'binary)
+                      (= (plist-get info :parent-depth) 32)
                       (not (and (plist-get info :damage-repaint)
                                 (> (plist-get info :repaint-count) 0))))
              (error "ARGB parent did not receive repaint notification: %S" info))
@@ -135,8 +145,17 @@
              (insert (json-serialize
                       (list :root_x (plist-get info :root-x)
                             :root_y (plist-get info :root-y)
-                            :clip clip :curve (car curves))))))
+                            :clip clip :curve (car curves)
+                            :style (quiver--style quiver-test-x11-parent))))))
          (quiver-test-x11-shot "overlay")
+         (when (eq quiver-test-x11-expect 'alpha)
+           ;; Synchronous external test: the helper must track actual
+           ;; Emacs WM movement/restacks even without new Lisp paint calls.
+           (quiver-test-x11-log "%s"
+             (quiver-test-x11-run "python3" "tests/quiver-x11-alpha-lifecycle.py"
+               (format "%s" (frame-parameter quiver-test-x11-parent 'window-id))
+               (number-to-string quiver-test-x11-window-id)
+               quiver-test-x11-output)))
          (quiver-test-x11-click)
          (run-at-time 0.5 nil #'quiver-test-x11-step 'hide))
         ('hide
@@ -144,7 +163,7 @@
            (error "Native overlay intercepted a physical click"))
          (quiver-test-x11-log "Physical click passed through native overlay")
          (quiver--hide-surface)
-         (unless (not (plist-get (quiver-x11-inspect) :mapped))
+         (unless (not (plist-get (quiver-test-x11-inspect) :mapped))
            (error "Native overlay failed to hide"))
          (when (timerp quiver--timer) (cancel-timer quiver--timer))
          (setq quiver--timer nil)
@@ -162,8 +181,12 @@
              (error "Destroyed child window still exists")))
          (quiver-test-x11-log "%s"
                               (quiver-test-x11-run "python3"
-                               "tests/quiver-x11-pixels.py" quiver-test-x11-output))
-         (quiver-test-x11-log "Native X11 GUI checks passed (Emacs %s)" emacs-version)
+                               (if (eq quiver-test-x11-expect 'alpha)
+                                   "tests/quiver-x11-alpha-pixels.py"
+                                 "tests/quiver-x11-pixels.py")
+                               quiver-test-x11-output))
+         (quiver-test-x11-log "Native X11 %s GUI checks passed (Emacs %s)"
+                              quiver-test-x11-expect emacs-version)
          (kill-emacs 0)))
     (error
      (quiver-test-x11-log "Native X11 smoke failed: %S" err)

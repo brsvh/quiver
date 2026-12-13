@@ -8,6 +8,7 @@ test -f /checkout/quiver.el
 rsync -rlt --delete \
     --exclude='.git' --exclude='*.elc' --exclude='*.eln' \
     --exclude='*.so' --exclude='*.dylib' --exclude='*.dll' \
+    --exclude='quiver-x11-alpha-helper' \
     --exclude='.quiver-build.*' --exclude='quiver-autoloads.el' \
     --exclude='quiver-pkg.el' /checkout/ /work/quiver/
 cd /work/quiver
@@ -54,7 +55,12 @@ websockify --web=/usr/share/novnc 0.0.0.0:6080 localhost:5900 &
 web_pid=$!
 pids+=("$web_pid")
 
-emacs -Q -L . -l examples/quiver-mock.el \
+extra=()
+if [[ "${QUIVER_X11_ALPHA:-0}" == 1 ]]; then
+    test -x quiver-x11-alpha-helper
+    extra=(--eval '(setq quiver-x11-rendering (quote alpha))')
+fi
+emacs -Q -L . "${extra[@]}" -l examples/quiver-mock.el \
     --eval '(quiver-semantic-demo)' >/tmp/quiver-emacs.log 2>&1 &
 pids+=("$!")
 wait "$web_pid"

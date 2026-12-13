@@ -57,7 +57,8 @@ When nil, the build script also respects the EMACS_INCLUDE environment variable.
 ;;;###autoload
 (defun quiver-build-native ()
   "Build the optional platform-native renderer in a compilation buffer.
-Use the running Emacs executable to select the module architecture and ABI.
+On Linux also build the optional ARGB helper when its sources and libraries
+are available.  Use the running Emacs executable to select the module architecture and ABI.
 Run asynchronously, and never load the resulting binary automatically.
 Restart Emacs after a successful build if a previous module was loaded."
   (interactive)

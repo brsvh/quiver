@@ -4,6 +4,9 @@ set -euo pipefail
 export DISPLAY=:98
 unset XAUTHORITY
 tmp=$(mktemp -d)
+# The disposable -ac server needs no cookie. Python Xlib still expects a file.
+export XAUTHORITY="$tmp/Xauthority"
+touch "$XAUTHORITY"
 pids=()
 cleanup() {
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done

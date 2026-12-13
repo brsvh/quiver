@@ -1,4 +1,4 @@
 (quiver
  :fetcher github
  :repo "vidjuheffex/quiver"
- :files (:defaults "LICENSE" "build.sh" ("native" "native/quiver.m" "native/quiver-x11.c")))
+ :files (:defaults "LICENSE" "build.sh" ("native" "native/quiver.m" "native/quiver-x11.c" "native/quiver-x11-alpha.c")))

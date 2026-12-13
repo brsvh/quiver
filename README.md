@@ -23,7 +23,7 @@ The macOS renderer draws transparent CoreAnimation vector paths without modifyin
 - For graphical arrows: dynamic-module support and a matching `emacs-module.h` header. On macOS use NS Emacs and the Xcode command-line tools; on Linux use X11 Emacs and the Cairo/XCB/Shape development packages.
 - For automatic annotations: one of the semantic providers listed above.
 
-Native rendering is optional; the Lisp package and highlighting fallback do not require native build tools. The X11 renderer uses a shaped, click-through child window with binary stroke coverage instead of per-pixel translucency.
+Native rendering is optional; the Lisp package and highlighting fallback do not require native build tools. Linux X11 offers a shaped, click-through child window and an optional composited, antialiased renderer with per-pixel opacity.
 
 ## Installation
 
@@ -32,7 +32,7 @@ Native rendering is optional; the Lisp package and highlighting fallback do not 
 ```elisp
 (use-package quiver
   :straight (:host github :repo "vidjuheffex/quiver"
-             :files (:defaults "build.sh" ("native" "native/quiver.m" "native/quiver-x11.c")))
+             :files (:defaults "build.sh" ("native" "native/quiver.m" "native/quiver-x11.c" "native/quiver-x11-alpha.c")))
   :commands (quiver-build-native quiver-eglot-enable)
   :hook ((eglot-managed-mode . quiver-eglot-setup)
          (emacs-lisp-mode . quiver-elisp-setup)))
@@ -85,6 +85,27 @@ If an older native module was already loaded, restart Emacs. Package upgrades
 or straight rebuilds may remove the compiled module; run the command again.
 On unsupported window systems or without a built module, the Lisp package and highlighting still work.
 No compiler is invoked automatically on installation, startup or Eglot activation.
+
+### Smooth Linux X11 arrows (optional)
+
+For per-pixel opacity and antialiasing, additionally install
+`libx11-dev libxext-dev libxrender-dev libxfixes-dev libxdamage-dev`,
+then run `M-x quiver-build-native` again. The same build command produces
+the native shaped module and the optional standalone C/Cairo helper. No
+Python or external language server is needed for the helper itself.
+
+```elisp
+(setq quiver-x11-rendering 'alpha)
+```
+
+The default is `binary`, the shaped child, which works without compositing.
+The alpha renderer requires a running compositor and a suitable ARGB visual.
+If the helper is missing, exits, or does not acknowledge a command, Quiver
+falls back to the shaped child. `M-x quiver-renderer-diagnostics` reports
+the actual opacity mode. The alpha implementation has been tested under
+Xvfb/Openbox/Picom; other window managers and compositors remain to be
+validated. Set the option back to `binary` if your setup misbehaves.
+
 
 ### Manual checkout
 
@@ -142,6 +163,7 @@ are headless. GUI geometry and mouse interaction remain manual tests.
 - `quiver-cache-size`, `quiver-cache-ttl`: 32 positive results per buffer, expiring 15 seconds after the original response. Set either to zero to disable reuse across bindings.
 - `quiver-highlight-references`: whether to highlight endpoints alongside arrows; fallback always highlights.
 - `quiver-line-width`, `quiver-opacity`, `quiver-max-arrows`: appearance and visible arrow limit.
+- `quiver-x11-rendering`: `binary` (default) or `alpha` (composited with fallback).
 - `quiver-routing`: `adaptive` (default) or `classic` (the previous algorithm).
 - `quiver-arrow-gap`: adaptive endpoint clearance, default 3 logical pixels.
 - `quiver-lane-spacing`: preferred adaptive lane separation, default 8 logical pixels.
@@ -289,15 +311,15 @@ Both LSP adapters share `quiver-lsp.el`: capability-based request selection, ref
 
 ## Status and limitations
 
-Quiver 0.1.0 is the first public release candidate. The macOS renderer, semantic demos, Python/Eglot integration and Emacs 31 Lisp provider have been exercised in a desktop Emacs session. The source includes 103 ERT tests (real Lisp scope tests are skipped without elisp-scope), plus a real lsp-mode stdio integration test. See GitHub Actions for current automated test and build results.
+Quiver 0.2.0 adds Linux X11 graphical rendering with optional antialiasing and opacity. The macOS renderer, semantic demos, Python/Eglot integration and Emacs 31 Lisp provider have been exercised in a desktop Emacs session. The source includes 106 ERT tests (real Lisp scope tests are skipped without elisp-scope), plus a real lsp-mode stdio integration test. See GitHub Actions for current automated test and build results.
 
 - One active editor window across the session; no simultaneous or cross-file arrows. Automatic point or hover annotations follow the selected ordinary window, clear on known graphical focus loss or minibuffer activation, and resume when an eligible window is selected again. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing; unrelated glyphs are not obstacles.
-- Initial native view selection uses temporary frame-title matching, then a weak view reference.
+- On macOS, initial native view selection uses temporary frame-title matching, then a weak view reference. X11 binds by the inner window ID.
 - Eglot's existing highlighting is unchanged, so it can issue redundant document-highlight requests. Emacs 30's Eglot piggybacks highlighting on hover, while 31 has a separate ElDoc function. Neither inspected version offers a shared snapshot-identified result; Quiver deliberately avoids intercepting those private request paths.
 - Stale replies are discarded. Eglot cancellation is logical only; lsp-mode requests additionally use cancellation tokens.
 - lsp-mode currently requires version 10's position codecs and one ordinary workspace. It honors explicit UTF-8/16/32 and the protocol's UTF-16 default for Quiver queries, without changing the client's own settings or document synchronization. If a client sends incorrect incremental updates, Quiver cannot repair them.
-- Linux X11 uses Cairo stroke coverage and an empty X Shape input region. Strokes are solid at nonzero opacity; the edge mask is binary, unlike macOS antialiasing. X Shape 1.1 and TrueColor are required. Linux PGTK/Wayland and Windows have highlighting fallback only.
+- Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. The optional alpha renderer uses an independent root-level sibling tracked by a separate process; a resize or invalidated native geometry can retire it for the current binding and fall back to binary. Very short transient restacking races and other compositors are not covered by the current CI. Linux PGTK/Wayland and Windows have highlighting fallback only.
 
 For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.
 
@@ -305,7 +327,7 @@ See the implementation for the renderer, controller, provider and native module 
 
 ## Linux renderer development
 
-The graphical renderer contract is in `quiver-renderer.el`; the existing NS adapter retains the same native module ABI. The Linux X11 adapter binds by native window ID and uses a separate checked XCB connection. See [Linux GUI development](docs/linux-development.md) for the isolated Docker desktop and graphical tests.
+The graphical renderer contract is in `quiver-renderer.el`; the existing NS adapter retains the same native module ABI. The Linux X11 adapter binds by native window ID, uses a separate checked XCB connection for the child, and can use a compositor-owned ARGB sibling through the optional C helper. See [Linux GUI development](docs/linux-development.md) for the isolated Docker desktop and graphical tests.
 
 ## Package development
 

@@ -1,6 +1,6 @@
 # Releasing Quiver
 
-## First release
+## Release checklist
 
 - [ ] Review all changes as the human maintainer, including the AI-assisted source.
 - [ ] Ensure all CI jobs are green, including actual archive build/install and package-lint checks.
@@ -9,7 +9,7 @@
 - [ ] Capture a real demo GIF or screenshot and add it to the README.
 - [ ] Confirm version in quiver.el and CHANGELOG.md.
 - [ ] Merge the release preparation PR.
-- [ ] Tag the reviewed commit `v0.1.0` and push the tag.
+- [ ] Tag the reviewed version (for example, `v0.2.0`) and push the tag.
 - [ ] Publish a GitHub release with notes and no prebuilt native binary.
 - [ ] Submit a single-recipe PR to MELPA, following its [current contributor guidelines](https://github.com/melpa/melpa/blob/master/CONTRIBUTING.org).
 
@@ -31,7 +31,7 @@ make package-lint
 make melpa-smoke
 ```
 
-On macOS also run `make native-smoke` and the graphical demos. The MELPA smoke
+On macOS also run `make native-smoke` and the graphical demos. On Linux run the native and alpha GUI checks in the [X11 lab](linux-development.md). The MELPA smoke
 test adapts only the recipe's fetch location to an isolated local Git clone
 of the committed checkout, and adds a temporary version tag to that clone.
 It builds and installs both a snapshot and release archive in fresh Emacs

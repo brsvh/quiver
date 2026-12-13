@@ -1,5 +1,5 @@
 EMACS ?= emacs
-.PHONY: all test byte-compile package-smoke package-lint melpa-smoke lsp-mode-test native-smoke x11-smoke x11-native-smoke svg-probe demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
+.PHONY: all test byte-compile package-smoke package-lint melpa-smoke lsp-mode-test native-smoke x11-smoke x11-native-smoke x11-alpha-helper x11-alpha-smoke svg-probe demo manual-demo routing-demo elisp-demo highlight-demo eglot-demo clean
 all:
 	EMACS="$(EMACS)" EMACS_INCLUDE="$(EMACS_INCLUDE)" ./build.sh
 
@@ -7,7 +7,7 @@ test:
 	"$(EMACS)" -Q --batch --eval '(setq native-comp-enable-subr-trampolines nil)' -L . -L examples -l tests/quiver-test.el -l tests/quiver-mode-test.el -l tests/quiver-eglot-test.el -l tests/quiver-lsp-test.el -l tests/quiver-build-test.el -l tests/quiver-elisp-test.el -f ert-run-tests-batch-and-exit
 
 byte-compile:
-	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver-renderer.el quiver.el quiver-mode.el quiver-build.el quiver-lsp.el quiver-eglot.el quiver-lsp-mode.el quiver-elisp.el
+	"$(EMACS)" -Q --batch -L . -f batch-byte-compile quiver-renderer.el quiver.el quiver-x11-alpha.el quiver-mode.el quiver-build.el quiver-lsp.el quiver-eglot.el quiver-lsp-mode.el quiver-elisp.el
 
 # Exercise package.el's VC installation and generated autoloads in isolation.
 package-smoke:
@@ -36,6 +36,13 @@ x11-smoke:
 x11-native-smoke: all
 	"$(EMACS)" -Q -L . -l tests/quiver-x11-native-smoke.el
 
+# The same explicit build used by installed packages produces both artifacts.
+x11-alpha-helper: all
+	test -x quiver-x11-alpha-helper
+
+x11-alpha-smoke: x11-alpha-helper
+	"$(EMACS)" -Q -L . -l tests/quiver-x11-alpha-smoke.el
+
 # Development-only child-frame probe; no native build or package autoloads.
 svg-probe:
 	"$(EMACS)" -Q -L . -l dev/x11/svg-probe.el
@@ -60,4 +67,4 @@ eglot-demo: all
 	"$(EMACS)" -Q -L . -l quiver-eglot.el --eval '(add-hook (quote eglot-managed-mode-hook) (function quiver-eglot-setup))' examples/demo.py
 
 clean:
-	rm -f quiver-native.so quiver-native.dylib quiver-x11.so *.elc
+	rm -f quiver-native.so quiver-native.dylib quiver-x11.so quiver-x11-alpha-helper *.elc

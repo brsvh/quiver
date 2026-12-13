@@ -10,7 +10,7 @@
               (directory-file-name (file-name-directory load-file-name))))
        (package-lint-main-file (expand-file-name "quiver.el" root))
        (files (mapcar (lambda (name) (expand-file-name name root))
-                      '("quiver.el" "quiver-renderer.el" "quiver-mode.el" "quiver-build.el"
+                      '("quiver.el" "quiver-renderer.el" "quiver-x11-alpha.el" "quiver-mode.el" "quiver-build.el"
                         "quiver-eglot.el" "quiver-elisp.el" "quiver-lsp.el"
                         "quiver-lsp-mode.el")))
        (errors 0) (warnings 0))

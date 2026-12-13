@@ -67,7 +67,21 @@ else
     "${CC:-cc}" -std=c11 -Wall -Wextra -O2 -fPIC -shared \
         -I "$EMACS_INCLUDE" "${flags[@]}" native/quiver-x11.c \
         -o "$tmp/$output" "${libs[@]}" -lm
+    # Smooth rendering is an optional second artifact.  Missing extra
+    # libraries must not prevent users from building the shaped child.
+    if [[ -f native/quiver-x11-alpha.c ]] && pkg-config --exists cairo x11 xext xrender xfixes xdamage; then
+        read -r -a alpha_flags <<< "$(pkg-config --cflags cairo x11 xext xrender xfixes xdamage)"
+        read -r -a alpha_libs <<< "$(pkg-config --libs cairo x11 xext xrender xfixes xdamage)"
+        "${CC:-cc}" -std=c11 -Wall -Wextra -O2 "${alpha_flags[@]}" \
+            native/quiver-x11-alpha.c -o "$tmp/quiver-x11-alpha-helper" "${alpha_libs[@]}" -lm
+        file "$tmp/quiver-x11-alpha-helper"
+    else
+        echo 'Optional ARGB helper not built: install X11, Xext, XRender, XFixes and XDamage development libraries and include native/quiver-x11-alpha.c.'
+    fi
 fi
 file "$tmp/$output"
 mv -f "$tmp/$output" "$output"
+if [[ -f "$tmp/quiver-x11-alpha-helper" ]]; then
+    mv -f "$tmp/quiver-x11-alpha-helper" quiver-x11-alpha-helper
+fi
 echo "Build complete. Restart Emacs if an earlier module was loaded."

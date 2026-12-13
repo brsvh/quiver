@@ -4,7 +4,7 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; URL: https://github.com/vidjuheffex/quiver
 ;; Keywords: tools, languages
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "30.1"))
 
 ;; This file is part of Quiver.
@@ -61,6 +61,16 @@ The default uses the macOS renderer's normal coordinate orientation."
 (defcustom quiver-opacity 0.85
   "Arrow opacity, from zero to one."
   :type 'number)
+
+(defcustom quiver-x11-rendering 'binary
+  "Choose the graphical surface on Linux X11.
+`binary' uses the shaped native child window.  `alpha' requests smooth
+per-pixel opacity through an independent compositor helper, falling back
+to the child when the helper or compositor is unavailable.
+A change takes effect on the next arrow session (or `quiver-refresh')."
+  :type '(choice (const :tag "Shaped child" binary)
+                 (const :tag "Antialiased, with fallback" alpha))
+  :group 'quiver)
 
 (defcustom quiver-max-arrows 20
   "Maximum number of visible arrows, subject to the native limit of 100."

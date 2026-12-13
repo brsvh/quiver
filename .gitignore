@@ -7,3 +7,5 @@ __pycache__/
 quiver-autoloads.el
 quiver-pkg.el
 .quiver-build.*/
+
+/quiver-x11-alpha-helper
