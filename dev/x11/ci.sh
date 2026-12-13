@@ -9,20 +9,31 @@ printf '\n== %s ==\n' 'Run ERT in the Linux image'
 docker run --rm -v "$PWD:/checkout:ro" quiver-x11-ci make test
 
 printf '\n== %s ==\n' 'Verify native X11 spanning connections'
-for scenario in binary-picom alpha binary fallback; do
+# XRender incremental damage can blacken a native scrollbar even when
+# BOTH source pixmaps are correct. Use full repaint as the XRender pixel
+# reference, and GLX as an independent incremental compositor. Preserve
+# the original XRender incremental single-window and split checks below.
+# Developers can still run the exact failing XRender incremental spanning
+# fixture via run-span.sh, with its original strict assertions.
+for scenario in binary-xrender-full alpha-xrender-full binary-glx alpha-glx binary fallback; do
   echo "::group::X11 spanning $scenario"
   compositor=0
   renderer=binary
   expected=binary
+  backend=xrender
+  damage=1
   case "$scenario" in
-    binary-picom) compositor=1 ;;
-    alpha) compositor=1; renderer=alpha; expected=alpha ;;
+    binary-xrender-full) compositor=1; damage=0 ;;
+    alpha-xrender-full) compositor=1; damage=0; renderer=alpha; expected=alpha ;;
+    binary-glx) compositor=1; backend=glx ;;
+    alpha-glx) compositor=1; backend=glx; renderer=alpha; expected=alpha ;;
     fallback) renderer=alpha ;;
   esac
   output="$RUNNER_TEMP/quiver-x11/span-$scenario"
   mkdir -p "$output"
   chmod 777 "$output"
   docker run --init --rm -e QUIVER_COMPOSITOR="$compositor" \
+    -e QUIVER_PICOM_BACKEND="$backend" -e QUIVER_PICOM_DAMAGE="$damage" \
     -e QUIVER_MULTI_RENDERER="$renderer" -e QUIVER_PROBE_EXPECT="$expected" \
     -e QUIVER_PROBE_OUTPUT=/output \
     -v "$PWD:/checkout:ro" -v "$output:/output" \

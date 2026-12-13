@@ -743,6 +743,152 @@ def simultaneous_windows(editor, helper, original, out):
     print("Win32 simultaneous split cleanup passed", flush=True)
 
 
+def spanning_windows(editor, helper, original, out):
+    """Validate public same-document spans on the actual scaled desktop."""
+    hwnd = original["hwnd"]
+
+    def layout(kind):
+        fixture_command(editor, out, "span-" + kind)
+        return json.loads((out / "span-geometry.json").read_text())
+
+    def state():
+        return json.loads((out / "span-status.json").read_text())
+
+    def drawn(geom, owner=True, serial=0):
+        value = state()
+        if (value["active"] and value["ready"] and value["owner"] == owner
+                and value["controllers"] == value["sessions"] == 1
+                and value["requests"] == 1 and value["overlays"] == 0
+                and not value["error"] and value["status"] == "drawn"
+                and value["serial"] >= serial and value["hwnd"]
+                and value["clip"] == geom["clip"] and value["curves"] == [geom["curve"]]
+                and user.IsWindowVisible(value["hwnd"])
+                and window_rect(value["hwnd"]) == clip_rect(geom)):
+            assert user.GetWindow(value["hwnd"], 4) == hwnd
+            assert user.GetDpiForWindow(value["hwnd"]) == monitor_dpi(hwnd)
+            return value
+
+    def different(a, b):
+        assert a.size == b.size
+        return sum(p != q for p, q in zip(a.getdata(), b.getdata()))
+
+    for side in ("right", "below"):
+        root = out / "spanning" / side
+        root.mkdir(parents=True, exist_ok=True)
+        # Separate the editor's changing text from the rendered pixels:
+        # obtain matching baselines and native reference rasters for both
+        # layouts before starting any public semantic controller.
+        expanded = layout(side)
+        activate(expanded)
+        park(hwnd)
+        union = clip_rect(expanded)
+
+        def capture(name):
+            return screenshot(root / (name + ".png"), union)
+
+        def crop(image, rect):
+            return image.crop((rect[0]-union[0], rect[1]-union[1],
+                               rect[2]-union[0], rect[3]-union[1]))
+
+        def ref(geom, name, baseline):
+            reference, popup = open_worker(helper, geom, root / ("reference-" + name))
+            try:
+                raw = (root / ("reference-" + name) / "surface.bgra").read_bytes()
+                rect = clip_rect(geom)
+                compare(root, crop(baseline, rect), crop(capture("reference-" + name), rect), raw)
+                assert_curve_geometry(geom, rect[2]-rect[0], rect[3]-rect[1], raw)
+                assert user.PostMessageW(popup, 0x0010, 0, 0)
+                wait_retired(reference, popup)
+                return raw
+            finally:
+                if reference.poll() is None:
+                    reference.terminate()
+                    reference.wait(timeout=8)
+
+        def verify(geom, name, baseline, raw):
+            rect = clip_rect(geom)
+            image = capture(name)
+            compare(root, crop(baseline, rect), crop(image, rect), raw)
+            # Compare all pixels outside the current native clip as well.
+            outside = image.copy()
+            outside.paste(crop(baseline, rect), (rect[0]-union[0], rect[1]-union[1]))
+            assert different(outside, baseline) <= 80, "Paint leaked outside current clip"
+            return image
+
+        before = capture("expanded-before")
+        expanded_raw = ref(expanded, "expanded", before)
+        local = layout("local")
+        local_before = capture("local-before")
+        local_raw = ref(local, "local", local_before)
+        hidden = layout("hidden")
+        hidden_before = capture("hidden-before")
+        assert not hidden["curve"]
+        assert layout("expanded") == expanded
+        fixture_command(editor, out, "span-enable")
+        first = wait_for(lambda: drawn(expanded), "Public spanning session did not draw", 20)
+        verify(expanded, "expanded-overlay", before, expanded_raw)
+
+        # Verify a genuinely painted pixel in the destination split is
+        # hit-tested through the popup, then click its actual reference.
+        remote = clip_rect(dict(expanded, clip=expanded["remote_clip"]))
+        width, height = union[2]-union[0], union[3]-union[1]
+        hit = next(((x, y) for y in range(remote[1]-union[1], remote[3]-union[1])
+                    for x in range(remote[0]-union[0], remote[2]-union[0])
+                    if 0 <= x < width and 0 <= y < height
+                    and expanded_raw[(y*width+x)*4+3] >= 150), None)
+        assert hit is not None, "No native stroke in destination text clip"
+        actual = user.WindowFromPoint(W.POINT(union[0]+hit[0], union[1]+hit[1]))
+        assert user.GetAncestor(actual, 2) == hwnd, "Spanning stroke intercepted input"
+        click(hwnd, expanded["target_click"])
+        peer = wait_for(lambda: drawn(expanded, owner=False), "Reference split did not own cached span")
+        assert expanded["target"][0] <= peer["point"] < expanded["target"][1]
+        wait_for(lambda: not user.IsWindow(first["hwnd"]),
+                 "Retired selected owner retained native window")
+        click(hwnd, expanded["source_click"])
+        returned = wait_for(lambda: drawn(expanded), "Source split did not regain cached span")
+        assert expanded["source"][0] <= returned["point"] < expanded["source"][1]
+        wait_for(lambda: not user.IsWindow(peer["hwnd"]),
+                 "Retired reference owner retained native window")
+        park(hwnd)
+        verify(expanded, "returned", before, expanded_raw)
+
+        assert layout("local") == local
+        shrunk = wait_for(lambda: drawn(local, serial=returned["serial"]+1),
+                          "Native spanning clip did not shrink")
+        assert (shrunk["hwnd"], shrunk["worker"]) == (returned["hwnd"], returned["worker"])
+        verify(local, "local-overlay", local_before, local_raw)
+        assert layout("hidden") == hidden
+
+        def hidden_ready():
+            value = state()
+            return (value["active"] and not value["ready"] and value["overlays"] == 2
+                    and value["status"] == "hidden" and value["worker"] == shrunk["worker"]
+                    and value["requests"] == 1 and not user.IsWindowVisible(shrunk["hwnd"]))
+
+        wait_for(hidden_ready, "Hidden spanning geometry did not retain highlight fallback")
+        concealed = capture("hidden-overlay")
+        # Fallback deliberately highlights the visible definition. Allow
+        # only its text row (and a two-pixel glyph overhang) to differ.
+        row = clip_rect(dict(hidden, clip=hidden["source_row"]))
+        rect = (max(union[0], row[0]-2), max(union[1], row[1]-2),
+                min(union[2], row[2]+2), min(union[3], row[3]+2))
+        concealed.paste(crop(hidden_before, rect), (rect[0]-union[0], rect[1]-union[1]))
+        assert different(concealed, hidden_before) <= 80, "Hide left residual arrow pixels"
+        assert layout("expanded") == expanded
+        restored = wait_for(lambda: drawn(expanded, serial=shrunk["serial"]+1),
+                            "Hidden span did not restore")
+        assert (restored["hwnd"], restored["worker"]) == (returned["hwnd"], returned["worker"])
+        verify(expanded, "restored", before, expanded_raw)
+        fixture_command(editor, out, "span-disable")
+        wait_for(lambda: not state()["active"] and state()["sessions"] == 0
+                 and state()["controllers"] == 0 and not user.IsWindow(restored["hwnd"]),
+                 "Spanning cleanup left native or semantic ownership")
+        assert different(capture("expanded-after"), before) <= 80
+        fixture_command(editor, out, "span-cleanup")
+        print(f"Win32 {side}: public spanning pixels, cached handoff, shrink, "
+              "hide, restore and cleanup passed", flush=True)
+
+
 def live_dpi_transition(editor, helper, dpi_lab, original, out):
     """Change real desktop DPI while one Emacs frame remains alive.
 
@@ -929,6 +1075,7 @@ def main(emacs, helper, out):
                 print(f"Real Win32 layered-window probe passed: {remaining} after clear", flush=True)
             installed_renderer(editor, helper, geom, out)
             simultaneous_windows(editor, helper, geom, out)
+            spanning_windows(editor, helper, geom, out)
             geom = fixture_command(editor, out, "geometry")
             if expected_scale == 100:
                 # Installed semantic activation may have caused redisplay;

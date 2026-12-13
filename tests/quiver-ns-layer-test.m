@@ -70,6 +70,22 @@ static void check_pair(bool flipped)
     CHECK(b->overlay == original_b && CGPathEqualToPath(bs.path, original_path));
     CHECK(update_overlay(b, parent, 1, bc, 1, bp, bst, false) == UpdateUnchanged);
 
+    /* Exercise the same expanded clip used for spanning connections,
+       then shrink it to its original window. The independent layer's
+       path, scale and clip remain unchanged through both updates. */
+    const double span_clip[4] = {10, 20, 740, 480};
+    const double span_path[1][8] = {{20, 30, 200, 20, 510, 110, 600, 140}};
+    CHECK(update_overlay(a, parent, 2, span_clip, 1, span_path, ast, false) == UpdateChanged);
+    CHECK(CGRectEqualToRect(a->overlay.frame,
+          CGRectMake(21, flipped ? 37 : 117, 740, 480)));
+    CHECK(a->overlay.masksToBounds && a->overlay.contentsScale == 2);
+    CHECK(CGPathGetBoundingBox(shape_of(a).path).size.width > 350);
+    CHECK(b->overlay == original_b && CGPathEqualToPath(bs.path, original_path));
+    CHECK(update_overlay(a, parent, 1, ac, 1, ap, narrow, false) == UpdateChanged);
+    CHECK(CGRectEqualToRect(a->overlay.frame,
+          CGRectMake(21, flipped ? 37 : 117, 350, 480)));
+    CHECK(b->overlay == original_b && CGPathEqualToPath(bs.path, original_path));
+
     /* Simulate a backing-scale change and parent layer replacement. */
     CHECK(update_overlay(a, parent, 2, ac, 1, ap, narrow, false) == UpdateChanged);
     CHECK(a->overlay.contentsScale == 2 && shape_of(a).contentsScale == 2);

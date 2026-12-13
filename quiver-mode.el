@@ -30,6 +30,21 @@
   :type '(choice (const auto) (const highlight))
   :group 'quiver)
 
+(defcustom quiver-connection-scope 'window
+  "Choose where automatic semantic arrows may connect.
+The default, `window', confines endpoints to the activation window.
+With `frame', resolve endpoints in visible ordinary windows displaying
+the same buffer in the activation window's frame.  This is independent of
+`quiver-window-scope', which chooses which windows activate bindings.
+When several controllers describe the same definition in one document
+snapshot, prefer the selected window, then frame window order, for
+native drawing.  Other controllers retain their local highlights.
+Cross-file and cross-frame connections are not supported.
+Set globally.  Manual `quiver-draw' remains window-local."
+  :type '(choice (const :tag "Within one window" window)
+                 (const :tag "Across same-document splits" frame))
+  :group 'quiver)
+
 (defcustom quiver-idle-delay 0.2
   "Seconds of idle time before requesting semantic relationships."
   :type 'number
@@ -505,6 +520,36 @@ do not start a recovery timer."
                        (not (frame-parent frame))
                        (quiver--renderer-for-system (window-system frame)))))))))
 
+(defun quiver--spanning-p ()
+  "Whether automatic native drawings may span same-document windows."
+  (eq quiver-connection-scope 'frame))
+
+(defun quiver--same-binding-p (a b)
+  "Whether A and B report the same definition in one document snapshot.
+A missing or ambiguous definition cannot identify a drawing owner."
+  (let ((ar (quiver--controller-result a))
+        (br (quiver--controller-result b)))
+    (and ar br
+         (quiver-result-definition ar)
+         (quiver-result-references ar)
+         (quiver-result-references br)
+         (equal (quiver-result-definition ar) (quiver-result-definition br))
+         (quiver--same-document-p (quiver--controller-query a)
+                                  (quiver--controller-query b)))))
+
+(defun quiver--native-primary-p (state)
+  "Whether STATE is the preferred native owner of its spanning binding.
+Window order is selected-first.  Only a still-current accepted result
+may suppress a peer; pending or unrelated queries cannot do so."
+  (or (not (quiver--spanning-p))
+      (let ((owner (quiver-query-window (quiver--controller-query state))))
+        (not (cl-loop for window in (quiver--annotation-windows)
+                      for candidate = (quiver--controller-for-window window)
+                      until (eq window owner)
+                      thereis (and candidate
+                                   (quiver--same-binding-p state candidate)
+                                   (quiver--binding-current-p candidate)))))))
+
 (defun quiver--native-slot-available-p (state)
   "Whether STATE can attach without displacing another drawing.
 A manual drawing takes precedence over automatic native rendering.
@@ -515,6 +560,7 @@ remain exclusive.  This check never loads a native module."
                           (quiver--renderer-for-system
                            (window-system (window-frame window))))))
     (and (window-live-p window)
+         (quiver--native-primary-p state)
          (not (quiver--session-for-window window))
          (or (null quiver--sessions)
              (and descriptor
@@ -545,28 +591,32 @@ remain exclusive.  This check never loads a native module."
 
 (defun quiver--native-status (state session err)
   "Receive native SESSION's update result for its owning controller STATE.
-A retired controller or session must never clear a newer surface."
+A retired controller or session must never clear a newer surface.
+A successfully hidden spanning drawing retains its binding and fallback."
   (when (and (quiver--controller-owned-p state)
              (quiver--session-owned-p session)
-             (eq session (quiver--controller-renderer state))
-             ;; A successful steady-state repaint needs no semantic snapshot.
-             (or err (not (quiver--controller-native-ready state))))
-    (if (not (quiver--binding-current-p state))
-        (quiver--dispose state)
-      (if err
-          (progn
-            (setf (quiver--controller-renderer state) nil
-                  (quiver--controller-native-ready state) nil
-                  (quiver--controller-render-error state) err)
-            (quiver--clear-session session)
-            (quiver--sync-highlights state)
-            (quiver--schedule-native-retry state))
-        (unless (quiver--controller-native-ready state)
-          (setf (quiver--controller-native-ready state) t
-                (quiver--controller-render-error state) nil
-                (quiver--controller-retry-delay state) nil)
-          (quiver--cancel-native-retry state)
-          (quiver--sync-highlights state))))))
+             (eq session (quiver--controller-renderer state)))
+    (let ((ready (and (not err)
+                      (or (not (quiver--session-spanning session))
+                          (plist-get (quiver--session-last-geometry session) :curves))
+                      t)))
+      ;; A successful steady-state repaint needs no semantic snapshot.
+      (when (or err (not (eq ready (quiver--controller-native-ready state))))
+        (if (not (quiver--binding-current-p state))
+            (quiver--dispose state)
+          (if err
+              (progn
+                (setf (quiver--controller-renderer state) nil
+                      (quiver--controller-native-ready state) nil
+                      (quiver--controller-render-error state) err)
+                (quiver--clear-session session)
+                (quiver--sync-highlights state)
+                (quiver--schedule-native-retry state))
+            (setf (quiver--controller-native-ready state) ready
+                  (quiver--controller-render-error state) nil
+                  (quiver--controller-retry-delay state) nil)
+            (quiver--cancel-native-retry state)
+            (quiver--sync-highlights state)))))))
 
 (defun quiver--try-native (state)
   "Attach STATE's accepted binding, retaining highlights until update succeeds."
@@ -582,7 +632,8 @@ A retired controller or session must never clear a newer surface."
                  (quiver--binding-current-p state))
         (condition-case err
             (let ((session (quiver--draw-session (quiver-query-window query)
-                                                 definition references)))
+                                                 definition references nil
+                                                 (quiver--spanning-p))))
               (if (and (quiver--session-owned-p session)
                        (quiver--binding-current-p state))
                   (setf (quiver--session-automatic session) t
@@ -604,42 +655,61 @@ Do not replace a manual drawing or another controller's native session."
              (quiver--native-retryable-p state))
     (quiver--try-native state)))
 
-(defun quiver--reconcile-native (state)
-  "Reconcile STATE's drawing with the current backend and slot ownership.
-Manual replacement or explicit clear can retire a drawing independently
-of its accepted semantic result.  Restore highlights until a new drawing
-is ready; retry without contacting the provider when its slot is free."
-  (when-let* ((result (quiver--controller-result state)))
-    (let* ((query (quiver--controller-query state))
-           (session (quiver--controller-renderer state)))
-      (with-current-buffer (quiver-query-buffer query)
-        (when (and session
+(defun quiver--drop-obsolete-native (state)
+  "Retire STATE's incompatible or duplicate native drawing, not its result.
+Called with the query buffer current.  Cancel retries for nonowners."
+  (let* ((session (quiver--controller-renderer state))
+         (admitted (and (eq quiver-backend 'auto)
+                        (quiver--native-primary-p state))))
+    (when (or (not admitted)
+              (and session
                    (or (not (quiver--session-owned-p session))
-                       (not (eq quiver-backend 'auto))))
-          (quiver--clear-session session)
-          (setf (quiver--controller-renderer state) nil
-                (quiver--controller-native-ready state) nil
-                (quiver--controller-render-error state) nil
-                (quiver--controller-retry-delay state) nil)
-          (quiver--cancel-native-retry state))
-        (cond
-         ((not (eq quiver-backend 'auto))
-          (quiver--cancel-native-retry state)
-          (setf (quiver--controller-render-error state) nil
-                (quiver--controller-retry-delay state) nil))
-         ((and (quiver-result-definition result)
-               (quiver-result-references result)
-               (not (quiver--controller-renderer state))
-               (not (timerp (quiver--controller-retry-timer state)))
-               (quiver--native-slot-available-p state))
-          (if (quiver--controller-render-error state)
-              (quiver--schedule-native-retry state)
-            (quiver--try-native state))))
-        (when (quiver--controller-owned-p state)
-          (quiver--sync-highlights state))))))
+                       (not (eq (quiver--session-spanning session)
+                                (quiver--spanning-p))))))
+      (quiver--clear-session session)
+      (setf (quiver--controller-renderer state) nil
+            (quiver--controller-native-ready state) nil
+            (quiver--controller-render-error state) nil
+            (quiver--controller-retry-delay state) nil)
+      (quiver--cancel-native-retry state)
+      (quiver--sync-highlights state))))
+
+(defun quiver--prune-span-owners ()
+  "Retire duplicate surfaces before any preferred controller acquires one.
+This is separate from semantic ownership: accepted results, caches,
+pending providers and unrelated native sessions are not retired."
+  (dolist (entry (copy-sequence quiver--controllers))
+    (let* ((state (cdr entry))
+           (buffer (quiver-query-buffer (quiver--controller-query state))))
+      (when (and (quiver--controller-owned-p state)
+                 (quiver--controller-result state)
+                 (buffer-live-p buffer))
+        (with-current-buffer buffer
+          (quiver--drop-obsolete-native state))))))
+
+(defun quiver--reconcile-native (state)
+  "Reconcile STATE's drawing with current backend, policy and ownership.
+Restore highlights until a drawing is acknowledged; never requery merely
+because a native owner or connection scope changed."
+  (when-let* ((result (quiver--controller-result state)))
+    (with-current-buffer (quiver-query-buffer (quiver--controller-query state))
+      (quiver--drop-obsolete-native state)
+      (when (and (eq quiver-backend 'auto)
+                 (quiver-result-definition result)
+                 (quiver-result-references result)
+                 (not (quiver--controller-renderer state))
+                 (not (timerp (quiver--controller-retry-timer state)))
+                 (quiver--native-slot-available-p state))
+        (if (quiver--controller-render-error state)
+            (quiver--schedule-native-retry state)
+          (quiver--try-native state)))
+      (when (quiver--controller-owned-p state)
+        (quiver--sync-highlights state)))))
 
 (defun quiver--annotate (state _result)
-  "Display the accepted binding in STATE, with immediate highlight fallback."
+  "Display STATE's accepted binding, retiring duplicate spanning owners first."
+  (when (quiver--spanning-p)
+    (quiver--prune-span-owners))
   (quiver--sync-highlights state)
   (quiver--try-native state))
 
@@ -768,6 +838,9 @@ transitions, including focus return after the last controller retired."
        (let ((query (cdr (assq (quiver-query-window
                                (quiver--controller-query state)) queries))))
          (not (quiver--controller-matches-query-p state query)))))
+    ;; Retire old spanning owners before acquiring the new preferred one.
+    (when (quiver--spanning-p)
+      (quiver--prune-span-owners))
     (dolist (entry queries)
       (if-let* ((state (quiver--controller-for-window (car entry))))
           (quiver--reconcile-native state)
@@ -908,8 +981,8 @@ transitions, including focus return after the last controller retired."
                          (quiver--controller-render-error state)))))
     (setq info
           (concat info
-                  (format " | scope: %S | activation: %S | input: %S"
-                          quiver-window-scope quiver-activation
+                  (format " | scope: %S | connections: %S | activation: %S | input: %S"
+                          quiver-window-scope quiver-connection-scope quiver-activation
                           (and state (quiver-query-activation
                                       (quiver--controller-query state))))))
     (message "%s" info)

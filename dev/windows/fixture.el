@@ -3,6 +3,7 @@
 (require 'quiver)
 (load (expand-file-name "tests/quiver-visible-fixture.el" quiver--directory) nil t)
 (require 'json)
+(load (expand-file-name "tests/quiver-spanning-fixture.el" quiver--directory) nil t)
 
 (defvar quiver-win32-output (getenv "QUIVER_PROBE_OUTPUT"))
 (defvar quiver-win32-buffer nil)
@@ -13,6 +14,8 @@
 (defvar quiver-win32-last-status nil)
 (defvar quiver-win32-splits nil)
 (defvar quiver-win32-split-status nil)
+(defvar quiver-win32-span nil)
+(defvar quiver-win32-span-status nil)
 
 (defun quiver-win32-write (name content)
   "Write CONTENT atomically to NAME in the private test directory."
@@ -276,6 +279,106 @@
       (goto-char (car quiver-win32-source))
       (quiver-win32-emit-geometry))))
 
+(defun quiver-win32-span-emit (kind)
+  "Record layout-matched real glyph geometry for the independent pixel probe."
+  (quiver-span-test-assert-layout quiver-win32-span kind)
+  (let* ((fixture quiver-win32-span)
+         (geometry (quiver-span-test-geometry fixture))
+         (owner (quiver-span-fixture-owner fixture))
+         (other (quiver-span-fixture-other fixture))
+         (buffer (quiver-span-fixture-buffer fixture))
+         (source (quiver-span-fixture-source fixture))
+         (target (quiver-span-fixture-target fixture))
+         (source-range (quiver--make-range source buffer))
+         (target-range (quiver--make-range target buffer)))
+    (unwind-protect
+        (let ((record
+               (list :hwnd (string-to-number (frame-parameter quiver-win32-frame 'window-id))
+                     :pid (emacs-pid) :clip (plist-get geometry :clip)
+                     :curve (or (car (plist-get geometry :curves)) [])
+                     :style (with-current-buffer buffer (quiver--style quiver-win32-frame))
+                     :source (vector (car source) (cdr source))
+                     :target (vector (car target) (cdr target))
+                     :owner_clip (quiver--edges-to-clip (window-inside-pixel-edges owner))
+                     :source_row
+                     (let* ((edges (window-inside-pixel-edges owner))
+                            (rect (quiver-span-test-rect fixture source owner)))
+                       (quiver--float-vector
+                        (car edges) (+ (cadr edges) (nth 1 rect))
+                        (quiver--edge-width edges) (- (nth 3 rect) (nth 1 rect))))
+                     :remote_clip (quiver--edges-to-clip (window-inside-pixel-edges other))
+                     :source_click (quiver-win32-click-coordinate source-range owner
+                                                                    (window-inside-pixel-edges owner))
+                     :target_click (if (eq kind 'hidden) []
+                                     (quiver-win32-click-coordinate target-range other
+                                                                    (window-inside-pixel-edges other))))))
+          (unless (eq (= 1 (length (plist-get geometry :curves))) (not (eq kind 'hidden)))
+            (error "Unexpected spanning geometry: %S" geometry))
+          (quiver-win32-write "span-geometry.json" (json-serialize record)))
+      (quiver--free-range source-range)
+      (quiver--free-range target-range))))
+
+(defun quiver-win32-span-setup (side)
+  (quiver-clear)
+  (with-selected-frame quiver-win32-frame
+    (setq quiver-win32-span (quiver-span-test-setup side)
+          quiver-win32-span-status nil)
+    (message nil)
+    (redisplay t)
+    (quiver-win32-span-emit 'expanded)))
+
+(defun quiver-win32-span-layout (kind)
+  (select-window (quiver-span-fixture-owner quiver-win32-span))
+  (quiver-span-test-layout quiver-win32-span kind)
+  (quiver-win32-span-emit kind))
+
+(defun quiver-win32-report-span ()
+  "Publish actual public controller, renderer and acknowledged worker state."
+  (when quiver-win32-span
+    (let* ((fixture quiver-win32-span)
+           (window (selected-window))
+           (state (quiver--controller-for-window window))
+           (session (quiver-span-test-session fixture))
+           (info (and session (funcall (quiver--renderer-inspect
+                                       (quiver--session-renderer session)))))
+           (geometry (and session (quiver--session-last-geometry session)))
+           (status
+            (json-serialize
+             (list :owner (if (eq window (quiver-span-fixture-owner fixture)) t :false)
+                   :point (window-point window)
+                   :active (if session t :false)
+                   :ready (if (and state (quiver--controller-native-ready state)) t :false)
+                   :controllers (length quiver--controllers)
+                   :sessions (length quiver--sessions)
+                   :requests (with-current-buffer (quiver-span-fixture-buffer fixture)
+                               quiver--requests)
+                   :overlays (if state (length (quiver--controller-overlays state)) 0)
+                   :error (if (and state (quiver--controller-render-error state))
+                              (error-message-string (quiver--controller-render-error state)) "")
+                   :clip (or (plist-get geometry :clip) [])
+                   :curves (vconcat (plist-get geometry :curves))
+                   :worker (or (plist-get info :worker) 0)
+                   :hwnd (or (plist-get info :window) 0)
+                   :serial (or (plist-get info :serial) 0)
+                   :status (format "%s" (plist-get info :status))))))
+      (unless (equal status quiver-win32-span-status)
+        (condition-case nil
+            (progn (quiver-win32-write "span-status.json" status)
+                   (setq quiver-win32-span-status status))
+          (file-error nil))))))
+
+(defun quiver-win32-span-cleanup ()
+  (let ((buffer (quiver-span-fixture-buffer quiver-win32-span)))
+    (quiver-span-test-disable quiver-win32-span)
+    (setq quiver-win32-span nil)
+    (with-selected-frame quiver-win32-frame
+      (delete-other-windows)
+      (switch-to-buffer quiver-win32-buffer)
+      (kill-buffer buffer)
+      (set-window-start (selected-window) 1)
+      (goto-char (car quiver-win32-source))
+      (quiver-win32-emit-geometry))))
+
 (defun quiver-win32-poll-command ()
   "Handle a fixed test command, never arbitrary Lisp from the harness."
   (let ((file (expand-file-name "command.txt" quiver-win32-output)))
@@ -298,6 +401,14 @@
               ("multi-restore-first" (quiver-win32-multi-restore-first))
               ("multi-clear-first" (quiver-win32-multi-clear-first))
               ("multi-cleanup" (quiver-win32-multi-cleanup))
+              ("span-right" (quiver-win32-span-setup 'right))
+              ("span-below" (quiver-win32-span-setup 'below))
+              ("span-expanded" (quiver-win32-span-layout 'expanded))
+              ("span-local" (quiver-win32-span-layout 'local))
+              ("span-hidden" (quiver-win32-span-layout 'hidden))
+              ("span-enable" (quiver-span-test-enable quiver-win32-span))
+              ("span-disable" (quiver-span-test-disable quiver-win32-span))
+              ("span-cleanup" (quiver-win32-span-cleanup))
               (_ (error "Unknown fixture command: %s" command)))
             (quiver-win32-write "ack.txt" command))
         (error
@@ -347,7 +458,8 @@
         (run-at-time .1 .1 #'quiver-win32-poll-command)
         (run-at-time .1 .1 #'quiver-win32-report-point)
         (run-at-time .05 .05 #'quiver-win32-report-native)
-        (run-at-time .05 .05 #'quiver-win32-report-splits))
+        (run-at-time .05 .05 #'quiver-win32-report-splits)
+        (run-at-time .05 .05 #'quiver-win32-report-span))
     (error
      (quiver-win32-write "emacs-error.txt" (error-message-string err))
      (kill-emacs 1))))

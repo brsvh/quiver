@@ -87,7 +87,89 @@ def native_bounds(g):
         dpy.close()
 
 
+def restore_evidence(index, surface_id):
+    """Record independent backing/root pixels only on a failed presentation."""
+    g = dict(record("expanded"), window=surface_id)
+    restored = f"expanded/restored-{index}"
+    if changed("expanded/overlay", restored, bounds(g)) <= 80:
+        return
+    from Xlib import X, display, error
+
+    folder = out / "expanded" / f"evidence-{index}"
+    folder.mkdir(exist_ok=True)
+    dpy = display.Display()
+    root = dpy.screen().root
+
+    def dump(drawable, name, region=None):
+        geom = drawable.get_geometry()
+        x, y, w, h = region or (0, 0, geom.width, geom.height)
+        raw = drawable.get_image(x, y, w, h, X.ZPixmap, 0xffffffff)
+        if raw is None:
+            raise RuntimeError("No XGetImage reply")
+        # The dedicated Debian Xvfb uses little-endian 32bpp storage for
+        # both 24-bit root and 32-bit ARGB visuals. Retain the alpha byte.
+        if raw.depth not in (24, 32) or len(raw.data) != w*h*4:
+            raise RuntimeError(f"Unexpected X image depth/stride: {raw.depth}")
+        (folder / (name + ".bgra")).write_bytes(raw.data)
+        Image.frombytes("RGB", (w, h), raw.data, "raw", "BGRX").save(
+            folder / (name + ".png"))
+        return dict(name=name, depth=raw.depth, size=[w, h])
+
+    reports = []
+    try:
+        left, top, right, bottom = bounds(g)
+        reports.append(dump(root, "root-direct", (left, top, right-left, bottom-top)))
+        for label, xid in (("parent", g["parent"]), ("overlay", g["window"])):
+            window = dpy.create_resource_object("window", xid)
+            try:
+                pixmap = window.composite_name_window_pixmap()
+                dpy.sync()
+                try:
+                    reports.append(dump(pixmap, label + "-redirected"))
+                finally:
+                    pixmap.free()
+                    dpy.sync()
+            except (error.XError, OSError, RuntimeError) as exc:
+                reports.append(dict(name=label, error=str(exc)))
+        for child in json.loads((out / "expanded/native-children.json").read_text()):
+            if child["map_state"] != X.IsViewable or child["window_class"] != X.InputOutput:
+                continue
+            x0, y0, x1, y1 = child["bounds"]
+            if x1 <= left or x0 >= right or y1 <= top or y0 >= bottom:
+                continue
+            try:
+                window = dpy.create_resource_object("window", child["window"])
+                reports.append(dump(window, f"child-{window.id}"))
+            except (error.XError, OSError, RuntimeError) as exc:
+                reports.append(dict(name=f"child-{child['window']}", error=str(exc)))
+    except (error.XError, OSError, RuntimeError) as exc:
+        reports.append(dict(error=str(exc)))
+    finally:
+        dpy.close()
+    (folder / "report.json").write_text(json.dumps(reports, indent=2) + "\n")
+    print(f"Saved independent live X11 evidence for restore {index}", flush=True)
+
+
 if len(sys.argv) > 2:
+    if sys.argv[2] == "--restore-evidence":
+        restore_evidence(int(sys.argv[3]), int(sys.argv[4]))
+        sys.exit(0)
+    if sys.argv[2] == "--hidden":
+        from Xlib import X, display, error
+
+        dpy = display.Display()
+        try:
+            window = dpy.create_resource_object("window", int(sys.argv[3]))
+            try:
+                assert window.get_attributes().map_state == X.IsUnmapped, (
+                    "Retired native spanning surface is still mapped")
+            except error.BadWindow:
+                # The compositor helper intentionally destroys on hide;
+                # the uncomposited child may retain an unmapped resource.
+                pass
+        finally:
+            dpy.close()
+        sys.exit(0)
     g = record(sys.argv[3])
     if sys.argv[2] == "--bounds":
         native_bounds(g)
@@ -130,12 +212,20 @@ assert (expanded[2] <= sibling[0] or sibling[2] <= expanded[0]
             "Spanning fixture is not disjoint from independent drawing", expanded, sibling)
 assert changed("local/before", "local/overlay", expanded, exclude=local) <= 80, (
     "Shrinking the native clip left residual or corrupted pixels outside it")
-assert changed("hidden/before", "hidden/overlay", expanded) <= 80, (
-    "Hiding the spanning connection left residual pixels")
-assert changed("expanded/overlay", "expanded/restored", expanded) <= 80, (
-    "Restored spanning pixels differ from the original")
-for path in ("expanded/before", "expanded/overlay", "local/overlay", "hidden/overlay",
-             "expanded/restored", "expanded/after", "local/after"):
+# A single successful remap does not establish compositor correctness.
+# Keep every intermediate capture and check the original pixel tolerances
+# on three real hide/restore transitions, not a retry-until-green test.
+transitions = []
+for i in range(1, 4):
+    hidden = f"hidden/overlay-{i}"
+    restored = f"expanded/restored-{i}"
+    transitions.extend((hidden, restored))
+    assert changed("hidden/before", hidden, expanded) <= 80, (
+        "Hiding the spanning connection left residual pixels", i)
+    assert changed("expanded/overlay", restored, expanded) <= 80, (
+        "Restored spanning pixels differ from the original", i)
+for path in ("expanded/before", "expanded/overlay", "local/overlay",
+             "expanded/after", "local/after", *transitions):
     assert changed("sibling/overlay", path, sibling) <= 80, (
         "Spanning update disturbed independent sibling", path)
 print(f"X11 {out.name}: spanning pixels, clip shrink/hide/restore, real input, "

@@ -159,7 +159,8 @@ Press F8 in the fixture buffers after visually checking each stage."
                     (not (plist-get (quiver-ns-smoke-state b) :bound)))
          (error "Final teardown failed"))
        (setq quiver-ns-smoke-stage nil)
-       (message "NS smoke checks passed; verify both arrows are gone"))
+       (message "NS local smoke passed; starting public spanning checks")
+       (load (expand-file-name "tests/quiver-ns-span-smoke.el" quiver--directory) nil t))
       (_ (user-error "Start with M-x quiver-ns-smoke-run")))))
 
 (run-at-time 1 nil #'quiver-ns-smoke-run)

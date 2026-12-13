@@ -31,7 +31,24 @@ for ((i=0; i<50; i++)); do
     sleep 0.1
 done
 if [[ "${QUIVER_COMPOSITOR:-0}" == 1 ]]; then
-    picom --backend xrender --config /dev/null >"$tmp/picom.log" 2>&1 &
+    # Select the compositor's rendering strategy explicitly. The default
+    # remains XRender with incremental damage for the original regressions.
+    # The spanning suite also uses XRender's full-repaint reference and
+    # GLX incremental composition; neither changes Quiver's rasterizer.
+    backend=${QUIVER_PICOM_BACKEND:-xrender}
+    damage=${QUIVER_PICOM_DAMAGE:-1}
+    case "$backend" in
+        xrender|glx) ;;
+        *) echo "Unknown Picom backend: $backend" >&2; exit 2 ;;
+    esac
+    case "$damage" in
+        1) damage_arg=--use-damage ;;
+        0) damage_arg=--no-use-damage ;;
+        *) echo "QUIVER_PICOM_DAMAGE must be 0 or 1" >&2; exit 2 ;;
+    esac
+    echo "Picom $(picom --version): backend=$backend incremental-damage=$damage"
+    LIBGL_ALWAYS_SOFTWARE=1 picom --backend "$backend" "$damage_arg" \
+        --config /dev/null >"$tmp/picom.log" 2>&1 &
     pids+=("$!")
     sleep 1
     if ! kill -0 "${pids[-1]}" 2>/dev/null; then
