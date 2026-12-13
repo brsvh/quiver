@@ -6,6 +6,12 @@
   the Emacs window's logical dimensions do not. The session-scoped
   geometry watcher also handles native invalidation and is cancelled
   during cleanup.
+- Semantic auto mode now falls back to highlights after native update
+  or geometry inspection failures and retries attachment with bounded
+  backoff. Successful recovery reuses the current semantic result
+  without an additional provider query.
+- Nested Wayland coverage includes Mutter and KWin, real KWin 150%
+  output scaling and live Mutter mixed-DPI frame moves.
 
 ## 0.3.0
 

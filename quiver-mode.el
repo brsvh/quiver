@@ -116,7 +116,8 @@ can use it to identify a connection or a semantic revision.")
 
 (defvar-local quiver-mode nil)
 (cl-defstruct quiver--controller
-  query timer cancel completed result overlays renderer render-error started-at)
+  query timer cancel completed result overlays renderer render-error started-at
+  native-ready retry-timer retry-delay)
 
 ;; One active semantic query/overlay across windows, matching renderer limits.
 (defvar quiver--active nil)
@@ -388,6 +389,7 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
     (setq quiver--active nil)
     (when (timerp (quiver--controller-timer state))
       (cancel-timer (quiver--controller-timer state)))
+    (quiver--cancel-native-retry state)
     (when-let* ((cancel (quiver--controller-cancel state)))
       (ignore-errors (funcall cancel)))
     (mapc #'delete-overlay (quiver--controller-overlays state))
@@ -414,26 +416,122 @@ Called with QUERY's buffer current.  Cache keys never retain windows."
       (overlay-put overlay 'evaporate t)
       (push overlay (quiver--controller-overlays state)))))
 
-(defun quiver--annotate (state result)
-  "Display RESULT through the renderer or highlights for controller STATE."
+(defun quiver--sync-highlights (state)
+  "Show STATE's result when native rendering is pending or unavailable.
+Do not duplicate existing highlights on repeated failures."
   (let* ((query (quiver--controller-query state))
-         (window (quiver-query-window query))
+         (result (quiver--controller-result state))
+         (buffer (quiver-query-buffer query)))
+    (when (and result (buffer-live-p buffer))
+      (with-current-buffer buffer
+        (if (or (not (quiver--controller-native-ready state))
+                quiver-highlight-references)
+            (unless (quiver--controller-overlays state)
+              (quiver--add-highlight state (quiver-result-definition result)
+                                     'quiver-definition)
+              (dolist (range (quiver-result-references result))
+                (quiver--add-highlight state range 'quiver-reference)))
+          (mapc #'delete-overlay (quiver--controller-overlays state))
+          (setf (quiver--controller-overlays state) nil))))))
+
+(defun quiver--binding-current-p (state)
+  "Whether STATE's accepted result still describes the selected binding.
+Movement between occurrences of that binding does not invalidate recovery."
+  (and (eq state quiver--active)
+       (let ((now (quiver--snapshot)))
+         (and (quiver--same-context-p (quiver--controller-query state) now)
+              (quiver--result-contains-p (quiver--controller-result state)
+                                         (quiver-query-position now))))))
+
+(defun quiver--native-retryable-p (state)
+  "Whether STATE has a graphical backend worth retrying.
+Terminals, unsupported platforms, highlight-only mode and child frames
+do not start a recovery timer."
+  (let* ((query (quiver--controller-query state))
+         (window (quiver-query-window query)))
+    (and (window-live-p window)
+         (with-current-buffer (quiver-query-buffer query)
+           (and (eq quiver-backend 'auto)
+                (let ((frame (window-frame window)))
+                  (and (display-graphic-p frame)
+                       (not (frame-parent frame))
+                       (quiver--renderer-for-system (window-system frame)))))))))
+
+(defun quiver--cancel-native-retry (state)
+  "Cancel STATE's one-shot renderer retry timer."
+  (when (timerp (quiver--controller-retry-timer state))
+    (cancel-timer (quiver--controller-retry-timer state)))
+  (setf (quiver--controller-retry-timer state) nil))
+
+(defun quiver--schedule-native-retry (state)
+  "Retry STATE with bounded exponential backoff and no provider request."
+  (when (and (eq state quiver--active)
+             (not quiver--session)
+             (quiver--native-retryable-p state)
+             (not (timerp (quiver--controller-retry-timer state))))
+    (let ((delay (min 15.0 (* 2 (or (quiver--controller-retry-delay state) .25)))))
+      (setf (quiver--controller-retry-delay state) delay
+            (quiver--controller-retry-timer state)
+            (run-at-time delay nil #'quiver--retry-native state)))))
+
+(defun quiver--native-status (state session err)
+  "Receive native SESSION's update result for its owning controller STATE.
+A retired controller or session must never clear a newer surface."
+  (when (and (eq state quiver--active)
+             (eq session quiver--session)
+             (eq session (quiver--controller-renderer state))
+             ;; A successful steady-state repaint needs no semantic snapshot.
+             (or err (not (quiver--controller-native-ready state))))
+    (if (not (quiver--binding-current-p state))
+        (quiver--dispose)
+      (if err
+          (progn
+            (setf (quiver--controller-renderer state) nil
+                  (quiver--controller-native-ready state) nil
+                  (quiver--controller-render-error state) err)
+            (quiver-clear)
+            (quiver--sync-highlights state)
+            (quiver--schedule-native-retry state))
+        (unless (quiver--controller-native-ready state)
+          (setf (quiver--controller-native-ready state) t
+                (quiver--controller-render-error state) nil
+                (quiver--controller-retry-delay state) nil)
+          (quiver--cancel-native-retry state)
+          (quiver--sync-highlights state))))))
+
+(defun quiver--try-native (state)
+  "Attach STATE's accepted binding, retaining highlights until update succeeds."
+  (let* ((query (quiver--controller-query state))
+         (result (quiver--controller-result state))
          (definition (quiver-result-definition result))
-         (references (quiver-result-references result))
-         (native (and (eq quiver-backend 'auto) definition references
-                      (condition-case err
-                          (quiver-draw window definition references)
-                        (error
-                         (setf (quiver--controller-render-error state) err)
-                         nil)))))
-    (when native
-      (setf (quiver--session-selected-only native) t))
-    (setf (quiver--controller-renderer state) native)
-    ;; Always retain highlights when a native overlay cannot be created.
-    (when (or (not native) quiver-highlight-references)
-      (quiver--add-highlight state definition 'quiver-definition)
-      (dolist (range references)
-        (quiver--add-highlight state range 'quiver-reference)))))
+         (references (quiver-result-references result)))
+    (with-current-buffer (quiver-query-buffer query)
+      (when (and (eq quiver-backend 'auto) definition references)
+        (condition-case err
+            (let ((session (quiver-draw (quiver-query-window query)
+                                        definition references)))
+              (setf (quiver--session-selected-only session) t
+                    (quiver--session-status-function session)
+                    (lambda (owner failure)
+                      (quiver--native-status state owner failure))
+                    (quiver--controller-renderer state) session))
+          (error
+           (setf (quiver--controller-render-error state) err)
+           (quiver--schedule-native-retry state)))))))
+
+(defun quiver--retry-native (state)
+  "Retry native rendering for STATE if its binding is still current.
+Do not replace a manual drawing or another controller's native session."
+  (quiver--cancel-native-retry state)
+  (when (and (quiver--binding-current-p state)
+             (not quiver--session)
+             (quiver--native-retryable-p state))
+    (quiver--try-native state)))
+
+(defun quiver--annotate (state _result)
+  "Display the accepted binding in STATE, with immediate highlight fallback."
+  (quiver--sync-highlights state)
+  (quiver--try-native state))
 
 (defun quiver--deliver (state raw-result &optional cached)
   "Accept RAW-RESULT for STATE only if its query is still current.
@@ -618,7 +716,8 @@ The delete hook runs before the frame is gone, so observe again later."
                    "Quiver: no active semantic query"
                  (format "Quiver: %s | result: %S | native error: %S"
                          (cond ((not (quiver--controller-completed state)) "pending")
-                               ((quiver--controller-renderer state) "native")
+                               ((quiver--controller-native-ready state) "native")
+                               ((quiver--controller-renderer state) "native pending")
                                ((quiver--controller-overlays state) "highlight")
                                (t "no binding"))
                          (quiver--controller-result state)

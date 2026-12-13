@@ -23,6 +23,11 @@
 (defvar quiver-pgtk-test-second-window nil)
 (defvar quiver-pgtk-test-native-frame nil)
 (defvar quiver-pgtk-test-frame-geometry nil)
+(defvar quiver-pgtk-test-semantic-requests 0)
+(defvar quiver-pgtk-test-recovery-state nil)
+(defvar quiver-pgtk-test-recovery-session nil)
+(defvar quiver-pgtk-test-recovery-result nil)
+(defvar quiver-pgtk-test-recovery-deadline nil)
 
 (defun quiver-pgtk-test-log (fmt &rest args)
   (princ (concat (apply #'format fmt args) "\n") #'external-debugging-output))
@@ -453,6 +458,7 @@
          (goto-char (car quiver-pgtk-test-source))
          (setq-local quiver-provider-function
                      (lambda (_query deliver)
+                       (cl-incf quiver-pgtk-test-semantic-requests)
                        (funcall deliver
                                 (make-quiver-result
                                  :definition quiver-pgtk-test-source
@@ -474,8 +480,56 @@
                       quiver--active
                       (eq (quiver--controller-renderer quiver--active) quiver--session))
            (error "Semantic auto backend did not own the native drawing"))
-         (quiver-mode -1)
-         (quiver-pgtk-test-next 'semantic-cleared))
+         (unless (and (quiver--controller-native-ready quiver--active)
+                      (not (quiver--controller-overlays quiver--active)))
+           (error "Native rendering did not retire the temporary highlights"))
+         (setq quiver-pgtk-test-recovery-state quiver--active
+               quiver-pgtk-test-recovery-session quiver--session
+               quiver-pgtk-test-recovery-result (quiver--controller-result quiver--active)
+               quiver-pgtk-test-recovery-deadline (+ (float-time) 10))
+         ;; Remove the real native binding underneath the live Lisp session.
+         ;; The geometry watcher must detect this without a new provider query
+         ;; or a manually invoked refresh.
+         (quiver-pgtk-clear)
+         (run-at-time .05 nil #'quiver-pgtk-test-step 'semantic-fallback))
+        ('semantic-fallback
+         (unless (eq quiver--active quiver-pgtk-test-recovery-state)
+           (error "Native loss retired the semantic result"))
+         (if (and (not quiver--session)
+                  (quiver--controller-render-error quiver--active)
+                  (= 2 (length (quiver--controller-overlays quiver--active)))
+                  (timerp (quiver--controller-retry-timer quiver--active)))
+             (progn
+               (quiver-pgtk-test-log "Real native binding loss fell back to highlights")
+               (run-at-time .1 nil #'quiver-pgtk-test-step 'semantic-recovered))
+           (if (< (float-time) quiver-pgtk-test-recovery-deadline)
+               (run-at-time .05 nil #'quiver-pgtk-test-step 'semantic-fallback)
+             (error "Native failure did not activate highlights: %S"
+                    (quiver-pgtk-inspect)))))
+        ('semantic-recovered
+         (unless (eq quiver--active quiver-pgtk-test-recovery-state)
+           (error "Recovery replaced the semantic controller"))
+         (if (and quiver--session
+                  (not (eq quiver--session quiver-pgtk-test-recovery-session))
+                  (quiver--controller-native-ready quiver--active)
+                  (plist-get (quiver-pgtk-inspect) :active)
+                  (> (plist-get (quiver-pgtk-inspect) :paints) 0))
+             (progn
+               (quiver-pgtk-test-assert-drawn quiver-pgtk-test-left)
+               (unless (and (eq quiver-pgtk-test-recovery-result
+                                (quiver--controller-result quiver--active))
+                            (= 1 quiver-pgtk-test-semantic-requests)
+                            (not (quiver--controller-overlays quiver--active))
+                            (not (quiver--controller-render-error quiver--active))
+                            (not (quiver--controller-retry-timer quiver--active)))
+                 (error "Recovery did not preserve the accepted result or cleanup"))
+               (quiver-pgtk-test-log "Native renderer recovered without a provider request")
+               (quiver-mode -1)
+               (quiver-pgtk-test-next 'semantic-cleared))
+           (if (< (float-time) quiver-pgtk-test-recovery-deadline)
+               (run-at-time .1 nil #'quiver-pgtk-test-step 'semantic-recovered)
+             (error "Native retry did not restore rendering: %S"
+                    (quiver-pgtk-inspect)))))
         ('semantic-cleared
          (quiver-pgtk-test-assert-cleared)
          (quiver-pgtk-test-log "Installed auto semantic renderer and mode cleanup passed")

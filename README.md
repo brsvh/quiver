@@ -162,7 +162,7 @@ are headless. GUI geometry and mouse interaction remain manual tests.
 
 ## Configuration
 
-- `quiver-backend`: `auto` (native where available, otherwise highlights) or `highlight`.
+- `quiver-backend`: `auto` (native where available, otherwise highlights) or `highlight`. Auto mode keeps highlights if native attachment or a later update fails, and retries a supported graphical backend with exponential backoff (0.5–15 seconds) while the same binding remains selected. Recovery reuses the accepted semantic result without contacting the language server; it never compiles a module or replaces a manual drawing. Highlight-only and unsupported window systems do not retry.
 - `quiver-activation`: `point` (default), `hover`, or `both`.
 - `quiver-idle-delay`: 0.2 seconds by default for uncached point bindings.
 - `quiver-hover-delay`: 0.15 seconds of stable pointer hits before an uncached hover request.
@@ -327,7 +327,7 @@ Quiver supports native graphical rendering on macOS NS, Linux X11, and Linux Way
 - Stale replies are discarded. Eglot cancellation is logical only; lsp-mode requests additionally use cancellation tokens.
 - lsp-mode currently requires version 10's position codecs and one ordinary workspace. It honors explicit UTF-8/16/32 and the protocol's UTF-16 default for Quiver queries, without changing the client's own settings or document synchronization. If a client sends incorrect incremental updates, Quiver cannot repair them.
 - Linux X11 uses Cairo and an empty X Shape input region. X Shape 1.1 and TrueColor are required. The default binary renderer uses solid strokes at nonzero opacity. The optional alpha renderer uses an independent root-level sibling tracked by a separate process; a resize or invalidated native geometry can retire it for the current binding and fall back to binary. Very short transient restacking races and other compositors are not covered by the current CI. Windows has highlighting fallback only.
-- Native Wayland uses GTK 3 and a uniquely identified EmacsFixed widget. The renderer is validated on Weston with Emacs 30.1 and 31.1 at integer scales 1 and 2. Non-Wayland PGTK displays, child frames and ambiguous widget hierarchies are rejected; semantic mode falls back to highlights when native attachment fails. Other compositors, fractional scaling and non-fullscreen frame resizing remain to be validated.
+- Native Wayland uses GTK 3 and a uniquely identified EmacsFixed widget. Nested CI validates Weston on Emacs 30.1 and 31.1 at scales 1 and 2, Mutter and KWin on Emacs 30.1, KWin at 150%, and live Mutter 1x/2x frame moves. Non-Wayland PGTK displays, child frames and ambiguous widget hierarchies are rejected; semantic mode falls back to highlights when attachment or updates fail. Full desktop shells, hardware rendering, mixed fractional/integer monitors and ordinary non-fullscreen resize/move behavior remain outside the validated matrix.
 
 For GUI lifecycle testing, open the same source buffer in two splits, switch between them, replace one split with a different buffer, and delete a split while a semantic request is pending. Switch between two GUI frames, focus another application, enter and leave the minibuffer, and close the frame showing arrows. Old arrows and highlights should disappear; the active eligible window should acquire fresh annotations. Batch tests cover the controller transitions and mocked focus notifications, not actual native focus events.
 

@@ -174,6 +174,25 @@
           (should (= queued 2)))
       (quiver-clear))))
 
+(ert-deftest quiver-geometry-watch-reports-inspection-failure ()
+  (let* ((notifications nil)
+         (renderer (quiver--renderer-create
+                    :name 'test :hide #'ignore :clear #'ignore
+                    :geometry-key (lambda () (error "Lost widget"))))
+         (session (quiver--session-create
+                   :renderer renderer
+                   :status-function (lambda (owner err)
+                                      (push (cons owner err) notifications))))
+         (quiver--session session))
+    (unwind-protect
+        (progn
+          (quiver--poll-geometry session)
+          (should (equal (quiver--session-last-error session) '(error "Lost widget")))
+          (should (equal notifications (list (cons session '(error "Lost widget")))))
+          (quiver--poll-geometry (quiver--session-create :renderer renderer))
+          (should (= 1 (length notifications))))
+      (quiver-clear))))
+
 (ert-deftest quiver-geometry-watch-is-opt-in ()
   (let* ((renderer (quiver--renderer-create :name 'test :clear #'ignore))
          (session (quiver--session-create :renderer renderer))

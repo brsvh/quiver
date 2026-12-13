@@ -181,6 +181,8 @@ title even if the widget is missing, ambiguous or not on Wayland."
 (defun quiver--pgtk-geometry-key ()
   "Return GTK state that can change independently of Emacs window hooks."
   (let ((info (quiver-pgtk-inspect)))
+    (unless (plist-get info :bound)
+      (error "Quiver PGTK: lost native widget"))
     (mapcar (lambda (key) (plist-get info key))
             '(:bound :mapped :width :height :scale :geometry-generation))))
 

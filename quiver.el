@@ -105,7 +105,7 @@ Lanes compress when the window has insufficient room."
 
 (cl-defstruct (quiver--session (:constructor quiver--session-create))
   window buffer source targets renderer selected-only calibration last-geometry last-error
-  geometry-key geometry-timer)
+  geometry-key geometry-timer status-function)
 
 ;; Milestone 1 deliberately has one active overlay at a time.  The session owns
 ;; a window (not merely a buffer), so split windows have unambiguous geometry.
@@ -468,6 +468,26 @@ selected.  Automatic sessions must still own the current semantic window."
       nil)
      (t t))))
 
+(defun quiver--notify-render-status (session err)
+  "Notify SESSION's optional owner of a rendering result or ERR.
+Never let an owner callback propagate an error into the renderer."
+  (when (eq session quiver--session)
+    (when-let* ((notify (quiver--session-status-function session)))
+      (condition-case callback-error
+          (funcall notify session err)
+        (error (message "Quiver renderer notification: %s"
+                        (error-message-string callback-error)))))))
+
+(defun quiver--render-failed (session err)
+  "Hide failed SESSION and report ERR only while it still owns the surface."
+  (when (eq session quiver--session)
+    (ignore-errors (quiver--hide-surface))
+    (setf (quiver--session-last-geometry session) nil)
+    (unless (equal err (quiver--session-last-error session))
+      (message "Quiver: %s" (error-message-string err)))
+    (setf (quiver--session-last-error session) err)
+    (quiver--notify-render-status session err)))
+
 (defun quiver--refresh (&optional expected)
   "Update the active overlay after redisplay.
 A delayed callback for EXPECTED must not touch a replacement session."
@@ -505,15 +525,9 @@ A delayed callback for EXPECTED must not touch a replacement session."
                                      (quiver--style (window-frame window))
                                      quiver-flip-y)
                     (quiver--hide-surface))
-                  (setf (quiver--session-last-error session) nil))))
-          (error
-           ;; A failure in a retired session must not hide the new overlay.
-           (when (eq session quiver--session)
-             (ignore-errors (quiver--hide-surface))
-             (setf (quiver--session-last-geometry session) nil)
-             (unless (equal err (quiver--session-last-error session))
-               (message "Quiver: %s" (error-message-string err)))
-             (setf (quiver--session-last-error session) err))))))))
+                  (setf (quiver--session-last-error session) nil)
+                  (quiver--notify-render-status session nil))))
+          (error (quiver--render-failed session err)))))))
 
 (defun quiver--queue (&rest _)
   "Coalesce redraw requests outside redisplay-sensitive hooks."
@@ -528,10 +542,12 @@ geometry key is sampled on the Emacs thread, never from a GTK callback."
   (when (eq expected quiver--session)
     (when-let* ((renderer (quiver--session-renderer expected))
                 (read-key (quiver--renderer-geometry-key renderer)))
-      (let ((key (funcall read-key)))
-        (unless (equal key (quiver--session-geometry-key expected))
-          (setf (quiver--session-geometry-key expected) key)
-          (quiver--queue))))))
+      (condition-case err
+          (let ((key (funcall read-key)))
+            (unless (equal key (quiver--session-geometry-key expected))
+              (setf (quiver--session-geometry-key expected) key)
+              (quiver--queue)))
+        (error (quiver--render-failed expected err))))))
 
 (defun quiver--watch-geometry (session)
   "Watch SESSION only when its renderer exposes independent geometry."
