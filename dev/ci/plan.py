@@ -26,6 +26,8 @@ LANES = (
     lane("lisp-linux-31.1", "Emacs 31.1 / ubuntu-latest", "lisp", emacs="31.1"),
     lane("lisp-macos-30.2", "Emacs 30.2 / macos-15", "lisp", os_="macos-15", emacs="30.2"),
     lane("lisp-macos-31.1", "Emacs 31.1 / macos-15", "lisp", os_="macos-15", emacs="31.1"),
+    lane("macos-gui", "macOS NS GUI lab", "macos-gui", os_="macos-15",
+         emacs="31.1", timeout=25),
     lane("lsp-mode", "lsp-mode / real transport", "lsp-mode", timeout=15),
     lane("packaging", "MELPA packaging and lint", "packaging", timeout=15, fetch_depth=0),
     lane("x11", "Linux X11 GUI lab", "x11"),
@@ -83,7 +85,7 @@ def path_scopes(path):
     if (path.startswith(("dev/windows/", "tests/quiver-win32-", "native/quiver-win32"))
             or path in {"quiver-win32.el", "build-windows.ps1"}):
         return ("windows",)
-    if path.startswith("tests/quiver-ns-") or path == "native/quiver.m":
+    if path.startswith(("dev/macos/", "tests/quiver-ns-")) or path == "native/quiver.m":
         return ("macos",)
     if path.startswith("packaging/") or path in {
         "tests/quiver-melpa-smoke.el", "tests/quiver-package-lint.el",

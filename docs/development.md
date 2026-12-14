@@ -24,17 +24,18 @@ The CI matrix runs byte compilation, ERT and an isolated package-vc
 installation on Emacs 30.1/30.2/31.1 on Linux and 30.2/31.1 on macOS.
 `make package-smoke` uses a Git checkout and may generate ignored package
 metadata in it. `make native-smoke` checks compilation, independent native
-CoreAnimation layer trees and module registration on macOS. CI Emacs binaries
-are headless, so real NS view attachment, pixels and mouse interaction still
-require a graphical Mac. Run `make ns-gui-smoke` with an NS Emacs executable
-and follow the prompts using F8 to inspect independent semantic splits.
+CoreAnimation layer trees and module registration on macOS. The separate NS
+GUI lane installs a graphical GNU Emacs and exercises actual WindowServer
+screenshots, split and spanning arrows, viewport changes and independent
+frame lifecycle. See the [macOS GUI lab](#macos-gui-lab). The interactive
+`make ns-gui-smoke` remains available for physical mouse and desktop checks.
 
 ## Platform notes and limitations
 
 See [GitHub Actions](https://github.com/vidjuheffex/quiver/actions) for current
 automated test results. The GUI labs exercise split-spanning and multi-frame
-drawings on Linux and Windows. The graphical NS smoke and two-file Eglot demo
-are desktop maintainer checks.
+drawings on Linux, Windows and macOS. The interactive graphical NS smoke and
+two-file Eglot demo remain useful desktop maintainer checks.
 
 - Automatic annotations default to the selected frame and window, with independent opt-in visible-frame and visible-window scopes. Opt-in frame connection scope can span compatible open documents; no cross-frame arrows. Automatic annotations clear on known graphical application focus loss or when their frame is suspended by minibuffer activation. Manual drawings stay pinned to their target window until cleared or that window stops displaying its buffer.
 - Visible, single-row endpoints and adaptive Bézier routing. Opt-in obstacle-aware routing samples displayed text and other routes within a bounded budget; avoidance is not guaranteed.
@@ -54,10 +55,30 @@ drawing. Switch to another GUI frame, focus another application, enter
 and leave the minibuffer, and close the frame showing arrows. With visible-frame scope, verify independent drawings persist while switching between Emacs frames; hidden/deleted frames and genuine app focus loss should retire only the affected owners. Eligible cached bindings should resume.
 Batch tests cover controller transitions; the X11 GUI lab also verifies
 real application focus changes, and the Linux/Windows labs exercise
-physical input and independent native lifecycle. Run the graphical NS
-smoke for real macOS split-window validation.
+physical input and independent native lifecycle. The NS GUI lab exercises
+real native presentation and frame lifecycle; physical mouse input and
+external application focus remain manual NS checks.
 
 See the implementation for the renderer, controller, provider and native module contracts. Quiver is language-agnostic when using either LSP adapter: the accuracy of arrows depends on the server's definition and occurrence responses.
+
+## macOS GUI lab
+
+Run on an unlocked graphical macOS desktop with an unpatched NS Emacs app,
+Xcode command line tools, Python 3, and screen capture permission for the
+launching terminal (the hosted runner supplies its own permissions):
+
+```sh
+bash dev/macos/run-gui.sh /Applications/Emacs.app /tmp/quiver-ns
+```
+
+The lab builds the installed native module, captures actual WindowServer
+window pixels (not a drawing reconstructed from Lisp), checks cyan stroke
+coverage against the computed curves and clips, checks clearing/restoring
+and sibling isolation, and runs the common graphical frame lifecycle fixture.
+The PNGs, geometry JSON and logs are retained on failure. The current CI lane
+checks the runner’s actual backing scale; it does not establish coverage of
+both 1x and 2x displays or mixed-monitor moves. Screen capture or GUI setup
+failure is a hard failure, never a skipped or simulated visual test.
 
 ## Linux renderer development
 

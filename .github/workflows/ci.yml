@@ -142,6 +142,29 @@ jobs:
         if: ${{ matrix.family == 'packaging' }}
         run: make package-lint
 
+      - uses: purcell/setup-emacs@34c6ded44899fd1bf74d2889558befd1750e61a7
+        if: ${{ matrix.family == 'macos-gui' }}
+        with:
+          version: ${{ matrix.emacs }}
+
+      - name: Install graphical GNU Emacs (NS)
+        if: ${{ matrix.family == 'macos-gui' }}
+        run: |
+          brew install --cask --no-binaries --appdir="$RUNNER_TEMP/quiver-apps" emacs-app
+
+      - name: Verify native NS rendering and lifecycle
+        if: ${{ matrix.family == 'macos-gui' }}
+        run: |
+          bash dev/macos/run-gui.sh "$RUNNER_TEMP/quiver-apps/Emacs.app" "$RUNNER_TEMP/quiver-ns"
+
+      - name: Save native macOS evidence
+        if: ${{ !cancelled() && matrix.family == 'macos-gui' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-ns-evidence
+          path: ${{ runner.temp }}/quiver-ns/
+          if-no-files-found: ignore
+
       - name: Run X11 lab
         if: ${{ matrix.family == 'x11' }}
         run: bash dev/x11/ci.sh

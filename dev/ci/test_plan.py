@@ -7,9 +7,9 @@ from plan import ALL, LANES, PORTABLE, SCOPES, select_event, select_paths
 
 class PlanTests(unittest.TestCase):
     def test_full_preserves_all_lanes(self):
-        self.assertEqual(len(LANES), 17)
-        self.assertEqual(len(ALL), 17)
-        self.assertEqual(len({item["name"] for item in LANES}), 17)
+        self.assertEqual(len(LANES), 18)
+        self.assertEqual(len(ALL), 18)
+        self.assertEqual(len({item["name"] for item in LANES}), 18)
         for item in LANES:
             self.assertTrue(item["os"])
             self.assertGreater(item["timeout"], 0)
@@ -22,7 +22,8 @@ class PlanTests(unittest.TestCase):
                         "tests/quiver-pgtk-native-smoke.el"],
             "windows": ["native/quiver-win32.cpp", "quiver-win32.el",
                         "dev/windows/run-gui.ps1", "build-windows.ps1"],
-            "macos": ["native/quiver.m", "tests/quiver-ns-native-test.el"],
+            "macos": ["native/quiver.m", "tests/quiver-ns-native-test.el",
+                      "dev/macos/run-gui.sh", "tests/quiver-ns-ci.el"],
         }
         for scope, paths in cases.items():
             for path in paths:
@@ -33,8 +34,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(SCOPES["x11"]), 1)
         self.assertEqual(len(SCOPES["wayland"]), 7)
         self.assertEqual(len(SCOPES["windows"]), 4)
-        self.assertEqual(len(SCOPES["macos"]), 2)
+        self.assertEqual(len(SCOPES["macos"]), 3)
         self.assertTrue(PORTABLE <= SCOPES["windows"])
+        self.assertIn("macos-gui", SCOPES["macos"])
+        self.assertNotIn("macos-gui", SCOPES["lisp"])
 
     def test_shared_pixel_helper(self):
         self.assertEqual(select_paths(["tests/quiver-x11-alpha-pixels.py"]),
