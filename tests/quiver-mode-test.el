@@ -160,7 +160,9 @@
        (quiver-test--request-now)
        (should (= 2 (length (quiver--controller-overlays (quiver--controller-for-window)))))
        (should (quiver--controller-render-error (quiver--controller-for-window)))
-       (should-not (quiver--controller-renderer (quiver--controller-for-window)))))))
+       (should-not (quiver--controller-renderer (quiver--controller-for-window)))
+       (let ((err (should-error (quiver-renderer-diagnostics) :type 'user-error)))
+         (should (string-match-p "Native unavailable" (error-message-string err))))))))
 
 (ert-deftest quiver-mode-recovers-without-requerying-and-cancels-retry ()
   (quiver-test--with-buffer
@@ -1247,6 +1249,11 @@
              (should-not (quiver--controller-native-ready b))
              (should (= 2 (length (quiver--controller-overlays b))))
              (should (timerp (quiver--controller-retry-timer b)))
+             ;; The healthy session in FIRST must not mask SECOND's failure.
+             (with-selected-window second
+               (let ((err (should-error (quiver-renderer-diagnostics) :type 'user-error)))
+                 (should (string-match-p "Background split lost surface"
+                                         (error-message-string err)))))
              (quiver--retry-native b)
              (let ((new (quiver--controller-renderer b)))
                (should new)

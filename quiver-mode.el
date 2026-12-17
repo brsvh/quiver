@@ -309,6 +309,11 @@ Use FRAME's own selection, without selecting it."
   "Return WINDOW's controller, defaulting to the selected window."
   (cdr (assq (or window (selected-window)) quiver--controllers)))
 
+(defun quiver--automatic-render-error ()
+  "Return the selected window's automatic rendering error, if any."
+  (when-let* ((state (quiver--controller-for-window)))
+    (quiver--controller-render-error state)))
+
 (defun quiver--controller-owned-p (state)
   "Whether STATE still owns its original window's registry entry."
   (and state

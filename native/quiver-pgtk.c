@@ -86,6 +86,8 @@ static void collect(GtkWidget *w, gpointer data)
     if (strcmp(G_OBJECT_TYPE_NAME(w),"EmacsFixed") == 0) {
         ++s->matches;
         s->found = w;
+        /* Child frames nest their own EmacsFixed here, even when hidden. */
+        return;
     }
     if (GTK_IS_CONTAINER(w))
         gtk_container_foreach(GTK_CONTAINER(w),collect,data);

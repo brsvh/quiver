@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1
+
+- Fix [#44](https://github.com/vidjuheffex/quiver/issues/44). On Wayland,
+  arrows continue to draw in the parent frame when a completion popup
+  or another child frame is visible or hidden. Run `M-x quiver-build-native`
+  and restart Emacs to pick up the PGTK fix.
+- `M-x quiver-renderer-diagnostics` reports the selected window's automatic
+  rendering error when no arrow session could be created.
+
 ## 0.6.0
 
 ### Connections across windows and files

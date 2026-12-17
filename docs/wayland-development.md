@@ -14,8 +14,10 @@ Cairo context and returns FALSE. Both use the `EmacsFixed` widget
 The [GTK3 draw signal](https://docs.gtk.org/gtk3/signal.Widget.draw.html)
 permits a connected-after handler to draw into that context.
 
-The renderer locates exactly one mapped `EmacsFixed` in a uniquely titled
-GtkWindow, and verifies its GDK display is Wayland. No private Emacs
+The renderer requires a single outermost `EmacsFixed` in a uniquely titled
+GtkWindow and verifies that the widget is mapped on Wayland. The search
+stops at each `EmacsFixed` so nested child frames cannot interfere with
+the parent, even when a completion popup stays hidden. No private Emacs
 symbols, widget struct layouts, or compositor-specific extensions are
 used. It draws shared Quiver cubic geometry with Cairo OVER blending
 inside the clip. It does not create a native input surface at all.
@@ -76,7 +78,8 @@ full graphical suite. Additional CI jobs validate KWin at 150% and a
 live Mutter 1x/2x monitor transition. This does not establish full
 GNOME Shell or Plasma desktop compatibility. Ordinary non-fullscreen
 frame resizing and broader focus transitions remain to be validated.
-Child frames and ambiguous GTK widget hierarchies are deliberately rejected.
+Quiver still rejects child frames as drawing targets and requires an
+unambiguous parent widget.
 No compiler runs automatically during installation or activation.
 
 To reproduce the scale-2 and Emacs 31.1 tests locally:

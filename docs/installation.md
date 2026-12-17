@@ -103,6 +103,10 @@ composited ARGB parents without the helper.
 
 ## Upgrading
 
+**Wayland users upgrading to 0.6.1** should run `M-x quiver-build-native`
+and restart Emacs to pick up the fix for arrows disappearing after a
+child frame opens.
+
 **Upgrading from 0.4.x:** the macOS NS, Linux X11 and Wayland/PGTK
 native module ABI changed in 0.5.0. After updating the Lisp package,
 run `M-x quiver-build-native` and restart Emacs when the build succeeds.

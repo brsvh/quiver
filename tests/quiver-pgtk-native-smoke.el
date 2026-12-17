@@ -435,9 +435,32 @@
               "tests/quiver-pgtk-fractional-pixels.py")
             quiver-pgtk-test-output))
          (quiver-pgtk-test-log "Native Wayland alpha and input checks passed")
+         (setq quiver-pgtk-test-left (selected-window))
+         (let ((child (make-frame `((parent-frame . ,quiver-pgtk-test-frame)
+                                    (visibility . nil) (no-accept-focus . t)
+                                    (minibuffer . nil) (width . 20) (height . 3)))))
+           (quiver-pgtk-test-next (list 'bind-parent child nil))))
+        (`(bind-parent ,child ,visible)
+         (unless (and (eq (frame-parent child) quiver-pgtk-test-frame)
+                      (eq (frame-visible-p child) visible))
+           (error "Expected child frame visibility %S" visible))
+         ;; Each draw must discover the parent widget from scratch.
+         (quiver-draw quiver-pgtk-test-left quiver-pgtk-test-source
+                      (list quiver-pgtk-test-target))
+         (quiver-pgtk-test-next (list 'check-parent child visible)))
+        (`(check-parent ,child ,visible)
+         (quiver-pgtk-test-assert-drawn quiver-pgtk-test-left)
+         (quiver-clear)
+         (if visible
+             (progn
+               (delete-frame child)
+               (quiver-pgtk-test-log "Parent painted with hidden and visible child frames")
+               (quiver-pgtk-test-next 'prepare-scroll))
+           (make-frame-visible child)
+           (quiver-pgtk-test-next (list 'bind-parent child t))))
+        ('prepare-scroll
          ;; Keep the pixel fixture unchanged until after the comparison.
          ;; Add enough text to scroll both endpoints completely offscreen.
-         (setq quiver-pgtk-test-left (selected-window))
          (with-current-buffer quiver-pgtk-test-buffer
            (save-excursion
              (goto-char (point-max))

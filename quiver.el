@@ -4,7 +4,7 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; URL: https://github.com/vidjuheffex/quiver
 ;; Keywords: tools, languages
-;; Version: 0.6.0
+;; Version: 0.6.1
 ;; Package-Requires: ((emacs "30.1"))
 
 ;; This file is part of Quiver.
@@ -1648,10 +1648,18 @@ Return the session; use quiver-clear to release it."
                       (list (quiver--make-range range (current-buffer))))))
       (quiver--queue-session session))))
 
+(declare-function quiver--automatic-render-error "quiver-mode" ())
+
 ;;;###autoload
 (defun quiver-renderer-diagnostics ()
-  "Report the active renderer's Lisp and native geometry in *Messages*."
+  "Report renderer geometry or the selected window's automatic rendering error."
   (interactive)
+  ;; Check for failed attachment before falling back to another window's session.
+  (when-let* (((not (quiver--session-for-window)))
+              ((fboundp 'quiver--automatic-render-error))
+              (failure (quiver--automatic-render-error)))
+    (user-error "No active arrow session in this window: %s"
+                (error-message-string failure)))
   (let ((session (quiver--current-session)))
     (unless session (user-error "No active arrow session"))
     (let ((info (format "Emacs %s | %s | %s\nRenderer: %s\nFlip Y: %s\nNative: %s\nGeometry: %S\nLast error: %S"
