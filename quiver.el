@@ -189,6 +189,57 @@ Singleton renderer descriptors cannot coexist with other sessions.")
         (end (marker-position (quiver--range-end range))))
     (and start end (< start end) (cons start end))))
 
+(defun quiver--non-text-display-spec-p (spec)
+  "Return non-nil if display SPEC renders solely in fringes or margins."
+  (cond
+   ((vectorp spec)
+    (and (> (length spec) 0)
+         (cl-every #'quiver--non-text-display-spec-p spec)))
+   ((consp spec)
+    (when-let* ((len (proper-list-p spec)))
+      (cond
+       ((eq (car spec) 'disable-eval)
+        (and (= len 2)
+             (quiver--non-text-display-spec-p (cadr spec))))
+       ((memq (car spec) '(left-fringe right-fringe))
+        (<= 2 len 3))
+       ((and (consp (car spec))
+             (eql (proper-list-p (car spec)) 2)
+             (eq (caar spec) 'margin)
+             (memq (cadar spec) '(left-margin right-margin)))
+        (= len 2))
+       (t
+        (cl-every #'quiver--non-text-display-spec-p spec)))))))
+
+(defun quiver--non-text-posn-string-p (string)
+  "Return non-nil if nonempty STRING renders solely in fringes or margins."
+  (and (stringp string)
+       (> (length string) 0)
+       (let ((pos 0)
+             (len (length string))
+             (ok t))
+         (while (and ok (< pos len))
+           (if (quiver--non-text-display-spec-p
+                (get-text-property pos 'display string))
+               (setq pos (or (next-single-property-change pos 'display string)
+                             len))
+             (setq ok nil)))
+         ok)))
+
+(defun quiver--text-posn-object-p (posn)
+  "Return non-nil if POSN refers to buffer text rather than an inline object.
+Accept strings whose `display' properties render solely in a fringe or
+margin, such as `refactor-suggestion-mode' indicators, because Emacs still
+reports the buffer glyph's text-area coordinates in POSN."
+  (and (null (posn-image posn))
+       (let ((object (posn-string posn)))
+         (or (null object)
+             (and (consp object)
+                  (stringp (car object))
+                  (integerp (cdr object))
+                  (<= 0 (cdr object) (length (car object)))
+                  (quiver--non-text-posn-string-p (car object)))))))
+
 (defun quiver--glyph (position window)
   "Return (X Y WIDTH HEIGHT) for visible buffer text at POSITION in WINDOW.
 Coordinates are relative to the window's text area, with a top-left origin."
@@ -199,7 +250,7 @@ Coordinates are relative to the window's text area, with a top-left origin."
                 (wh (posn-object-width-height p)))
       (when (and (eq (posn-window p) window)
                  (null (posn-area p))
-                 (null (posn-object p))
+                 (quiver--text-posn-object-p p)
                  (equal (posn-point p) position)
                  (numberp (car xy)) (numberp (cdr xy))
                  (numberp (car wh)) (numberp (cdr wh))
